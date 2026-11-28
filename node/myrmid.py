@@ -1837,6 +1837,7 @@ def cmd_serve(args) -> None:
     if sp.key:
         hosts = HostManager(args, router, sp.key, sup.known)
         router.waker = hosts.wake_and_wait
+        router.hit_lookup = hosts.expert_hit
         hosts.start()
     elif args.assign or args.hosts:
         die("Hosts need an API key on the master (it is their cluster key); leave out --api-key \"\".")
@@ -6789,11 +6790,27 @@ class HostAgent:
             req = urllib.request.Request(f"http://127.0.0.1:{self.api_port}/metrics",
                                          headers={"Authorization": f"Bearer {self.key}"})
             with urllib.request.urlopen(req, timeout=2) as r:
-                for line in r.read().decode().splitlines():
+                text = r.read().decode()
+            if text.lstrip().startswith("{"):
+                # Strata, Maya, PolyStrata: their JSON (the Monitor tab's), with the expert cache per request
+                d = json.loads(text)
+                live = d.get("live") or {}
+                busy = live.get("running")
+                if busy is None:
+                    busy = 1 if live.get("state") in ("reading", "generating") else 0
+                out["requests_processing"] = busy
+                out["requests_deferred"] = int(live.get("waiting") or live.get("queued") or 0)
+                hits = [[round(float(q["time"]), 1), q.get("hit_rate"), q.get("pcie_share")]
+                        for q in (d.get("requests") or []) if q.get("time") and q.get("hit_rate") is not None]
+                if hits:
+                    out["expert_hits"] = hits
+                    out["expert_hit_avg"] = round(sum(h[1] for h in hits) / len(hits), 4)
+            else:
+                for line in text.splitlines():
                     if line.startswith("llamacpp:") and " " in line:
                         k, _, v = line.rpartition(" ")
                         out[k.replace("llamacpp:", "")] = _num(v)
-        except OSError:
+        except (OSError, ValueError, TypeError, KeyError):
             pass
         return out
 
@@ -9209,6 +9226,7 @@ class Router:
             pass
         self.key_index = {k["hash"]: kid for kid, k in self.keys.items() if k.get("hash")}
         self.key_inflight: dict[str, int] = {}  # running requests per own key (its "parallel" limit)
+        self.hit_lookup = None  # callback(where, t) -> (hit_rate, pcie_share): Strata's expert cache for a request
 
     # API keys ------------------------------------------------------------------
 
@@ -10511,6 +10529,18 @@ class Router:
         with self.lock:
             reqs = list(self.reqlog)[-200:][::-1]
         reqs = [{**r, "host": client_host(r.get("ip") or "")} if r.get("ip") else r for r in reqs]
+        if self.hit_lookup:  # the expert cache's hit rate: the engine reports it a moment after the request
+            for r in reqs:
+                if r.get("hit") is None and r.get("status") == 200 and time.time() - r["t"] < 3600:
+                    try:
+                        got = self.hit_lookup(r.get("where") or "", r["t"])
+                    except Exception:  # noqa: BLE001 - the monitor must not break
+                        got = None
+                    if got:
+                        r["hit"], r["pcie"] = got
+                        for e in self.reqlog:  # keep it, so the host need not keep the request
+                            if e["t"] == r["t"] and e.get("where") == r.get("where"):
+                                e["hit"], e["pcie"] = got
         with self.lock:
             return {"requests": reqs, "totals": dict(self.reqtotals)}
 
@@ -10799,6 +10829,19 @@ class HostManager:
         and not put to sleep, e.g. while it is off or being worked on."""
         h = self.hosts.get(hid) or {}
         return (h.get("pc") or hid) in getattr(self, "maint", set())
+
+    def expert_hit(self, where: str, t: float) -> Optional[tuple]:
+        """Strata's (Maya's) expert cache hit rate for the request that started on host `where` at time t."""
+        best = None
+        with self.lock:
+            for h in self.hosts.values():
+                if h.get("name") != where:
+                    continue
+                for rec in ((h.get("status") or {}).get("metrics") or {}).get("expert_hits") or []:
+                    d = abs(float(rec[0]) - t)
+                    if d <= 3 and (best is None or d < best[0]):
+                        best = (d, rec[1], rec[2])
+        return (best[1], best[2]) if best else None
 
     def update_router(self) -> None:
         backends = []
