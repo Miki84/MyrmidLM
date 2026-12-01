@@ -8247,7 +8247,7 @@ class HostNode:
 
         self.args, self.key = args, key
         self.lock = threading.RLock()
-        self.devices = probe(bench=False)
+        self.devices = self._probe_at_start()
         # the embedding model first: a GPU it keeps is not for the big models
         self.embed = EmbedService(args, key, [d for d in usable_gpus(self.devices, include_reserved=True)
                                               if d.type == "gpu"])
@@ -8276,6 +8276,49 @@ class HostNode:
             self.layout = "split"
         if self.layout not in HOST_LAYOUTS or (self.layout in ("per_gpu", "groups") and len(self.gpus) < 2):
             self.layout = "split"
+
+    @staticmethod
+    def _probe_at_start() -> list:
+        """The devices, once the driver shows every NVIDIA card: right after a boot a card can take a while (the
+        driver loads, a card wakes from power saving), and llama.cpp then lists fewer GPUs than the PC has; the
+        saved layout ("Jede GPU ein eigenes Modell", groups) would fall back to one model and the assignments of the
+        missing GPU go nowhere. Up to 3 minutes; a probe that fails meanwhile is tried again too."""
+        want = 0
+        if shutil.which("nvidia-smi"):
+            try:
+                want = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True,
+                                      timeout=20).stdout.count("GPU ")
+            except (OSError, subprocess.TimeoutExpired):
+                want = 0
+        end, last, said = time.time() + 180, None, False
+        while True:
+            try:
+                last = probe(bench=False)
+                have = sum(1 for d in last if d.type == "gpu" and d.name.upper().startswith("CUDA"))
+                if not want or have >= want or time.time() > end:
+                    if want and have < want:
+                        log(f"Host: llama.cpp sees {have} of the {want} NVIDIA GPUs nvidia-smi lists; going on "
+                            "with those (check the card, or restart: sudo systemctl restart myrmid-host)")
+                    return last
+                if not said:
+                    log(f"Host: llama.cpp sees {have} of {want} NVIDIA GPUs yet; waiting for the rest (up to 3 min)")
+                    said = True
+            except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as e:
+                if time.time() > end:
+                    if last is not None:
+                        return last
+                    raise
+                if not said:
+                    log(f"Host: listing the devices failed ({e}); trying again (up to 3 min)")
+                    said = True
+            time.sleep(5)
+            # nvidia-smi may list a card only now
+            if shutil.which("nvidia-smi"):
+                try:
+                    want = max(want, subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True,
+                                                    timeout=20).stdout.count("GPU "))
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
 
     def check_groups(self, groups) -> str:
         """What is wrong with GPU groups ([["CUDA0"], ["CUDA1", "CUDA2"]]), "" if nothing: every GPU in exactly one

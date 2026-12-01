@@ -1141,8 +1141,10 @@ write_unit() {  # write_unit NAME BESCHREIBUNG EXECSTART [ZUSÄTZLICHE SERVICE-Z
     local name="$1" desc="$2" exec="$3" more="${4:-}" active="${5:-on}" unit="/etc/systemd/system/$1.service"
     local content="[Unit]
 Description=$desc
-After=network-online.target avahi-daemon.service
+After=network-online.target avahi-daemon.service nvidia-persistenced.service systemd-modules-load.service
 Wants=network-online.target
+# nach einem Neustart kann der Start scheitern, solange der GPU-Treiber lädt: nie endgültig aufgeben
+StartLimitIntervalSec=0
 
 [Service]
 ExecStart=$exec
