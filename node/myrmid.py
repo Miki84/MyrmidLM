@@ -4444,7 +4444,7 @@ SERVICES = ("myrmid-server", "myrmid-worker", "myrmid-host")
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 RELEASE_RE = re.compile(r"^(\d+\.\d+\.\d+|main-[0-9a-f]{7,40})$")
 UPDATE_ACTIONS = ("check", "prepare", "activate", "rollback", "auto", "strata-install", "maya-install",
-                  "polystrata-install")
+                  "polystrata-install", "ninfer-install")
 UPDATE_HEALTH_S = 30  # services must stay up this long after a switch
 UPDATE_SELF_AFTER_S = 7 * 86400  # a worker whose master never asks switches itself after a week
 MIN_BUILD_FREE_GB = 3
@@ -4878,7 +4878,7 @@ def update_apply_request() -> dict:
     if version is not None and not RELEASE_RE.match(str(version)):
         raise UpdateError(f"not a release: {version}")
     log(f"Update request: {action} {version or ''}".rstrip())
-    if action in ("strata-install", "maya-install", "polystrata-install"):
+    if action in ("strata-install", "maya-install", "polystrata-install", "ninfer-install"):
         return strata_install_start(req, EXTS[action.split("-")[0]])
     if action == "check":
         return update_check()
@@ -5568,6 +5568,8 @@ class Ext:
         # The server takes the cards as --gpu (nvidia-smi numbers, several = a layer split); without <P>_GPU the
         # configuration's own "gpu" counts. Strata: the clone itself or its terminal/ folder (0.2.16): both work.
         p = self.env_prefix
+        if self.kind == "ninfer":  # its V100 launcher, with the measured defaults; the model comes from the env file
+            return "ExecStart=/bin/sh -c 'exec \"$$PWD\"/scripts/run-v100.sh \"$${NINFER_MODEL_KEY}\"'"
         cd = f"[ -f {self.subdir}/serve/server.py ] && cd {self.subdir}; " if self.subdir else ""
         par = f" $${{{p}_PARALLEL:+--parallel \"$${p}_PARALLEL\"}}" if self.parallel_cli else ""
         # the venv's python by its full path: Strata and PolyStrata run the same server.py --engine strata, and the
@@ -5631,7 +5633,18 @@ POLY_X = Ext("polystrata", "PolyStrata", "https://github.com/simplexai-labs/Poly
               "minicpmv:Q4_K_M", "groot:Q4_K_M", "qwen:IQ3_S", "glm:3.0BIT", "glm:REAP50-Q3_K_M", "glm:UD-IQ2_XXS",
               "deepseek:UD-IQ2_XXS"), "qwen36:UD-Q4_K_M", True, True,
              kind="strata", cfg_key="strata", size="10-180 GB je nach Modell", dir_names=("polystrata", "PolyStrata"))
-EXTS = {x.key: x for x in (STRATA_X, MAYA_X, POLY_X)}
+# ninfer (github.com/ashalliants/ninfer-3090): its own C++/CUDA server for Qwen3.8 on a Tesla V100 (sm_70), built here
+# with CUDA 12.9; MyrmidLM keeps one ninfer-<model>.json per downloaded model (model, context, cards)
+NINFER_X = Ext("ninfer", "ninfer", "https://github.com/ashalliants/ninfer-3090.git", "",
+               ("qwen38-27b", "qwen38-27b-qad", "qwen36-35b-a3b", "qwen38-flash-next", "qwen38-flash-next-iq3"),
+               "qwen38-27b", False, True, kind="ninfer", size="18-45 GB je nach Modell",
+               dir_names=("ninfer", "ninfer-3090"))
+NINFER_TITLES = {"qwen38-27b": "Qwen3.8-27B", "qwen38-27b-qad": "Qwen3.8-27B (NVIDIA NVFP4 QAD)",
+                 "qwen36-35b-a3b": "Qwen3.6-35B-A3B", "qwen38-flash-next": "Qwen3.8-Flash-Next (IQ2_XS)",
+                 "qwen38-flash-next-iq3": "Qwen3.8-Flash-Next (UD-IQ3_XXS)"}
+NINFER_APT = ("cmake", "ninja-build", "pkg-config", "ccache", "libavformat-dev", "libavcodec-dev", "libavutil-dev",
+              "libswscale-dev", "libzstd-dev", "libcurl4-openssl-dev", "git", "curl")
+EXTS = {x.key: x for x in (STRATA_X, MAYA_X, POLY_X, NINFER_X)}
 _EXT_CUR = [STRATA_X]  # root's commands (myrmid strata ..., myrmid maya ...) work on one engine per process
 
 
@@ -5702,7 +5715,10 @@ def strata_pid(port: int = 0, x: Optional["Ext"] = None) -> Optional[int]:
                 argv = f.read().decode(errors="replace").split("\0")
         except OSError:
             continue
-        if not any(a.endswith("serve/server.py") for a in argv) or _cx(x).server_engine not in argv:
+        if _cx(x).kind == "ninfer":
+            if not argv[0].endswith("ninfer-serve"):
+                continue
+        elif not any(a.endswith("serve/server.py") for a in argv) or _cx(x).server_engine not in argv:
             continue
         # Strata and PolyStrata: the same server; the venv's full path (our unit gives it) says whose it is
         home = (strata_conf(x).get("dir") or "").rstrip("/")
@@ -5951,6 +5967,8 @@ def _strata_work(d: Path) -> Path:
 
 
 def _is_strata_dir(d: Path) -> bool:
+    if _cx().kind == "ninfer":
+        return (d / "scripts" / "run-v100.sh").is_file()
     return (_strata_work(d) / "serve" / "server.py").is_file()
 
 
@@ -5977,6 +5995,8 @@ def _ext_catalog(conf: dict, d: Path, x: Optional["Ext"] = None) -> dict:
     names its families and builds (read with its Python as its user); its Qwen builds are the ones the install
     offers. Maya: its own quants, by family."""
     x = _cx(x)
+    if x.kind == "ninfer":
+        return {"qwen": {"title": "Qwen (ninfer, Tesla V100)", "models": {m: "" for m in x.models}}}
     if x.kind == "maya":
         titles = {"glm": "GLM-5.3-Flash", "deepseek": "DeepSeek-V4.1-Flash", "minimax": "MiniMax-M3.1-Flash",
                   "hy4": "Tencent Hy4-Flash"}
@@ -6036,6 +6056,70 @@ def _strata_env_text(config: str, port: int, key: str, gpus: str = "", parallel:
     p = _cx(x).env_prefix
     return (f"{p}_CONFIG={config}\n{p}_PORT={port}\n{_cx(x).api_key_env}={key}\n{p}_GPU={gpus}\n"
             f"{p}_PARALLEL={parse_parallel(parallel) or ''}\n")
+
+
+def _ninfer_cfg(d: Path, cfg: str) -> dict:
+    try:
+        data = json.loads((d / cfg).read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _ninfer_write_cfg(conf: dict, d: Path, cfg: str, data: dict) -> None:
+    """ninfer-<model>.json beside the checkout, owned by the engine's user."""
+    import pwd
+
+    path = d / cfg
+    path.write_text(json.dumps(data, indent=1) + "\n")
+    pw = pwd.getpwnam(conf["user"])
+    os.chown(path, pw.pw_uid, pw.pw_gid)
+    os.chmod(path, 0o644)
+
+
+def _ninfer_env_text(conf: dict, d: Path, cfg: str, port: int, key: str, gpus: str, parallel: int) -> str:
+    """What run-v100.sh starts with: the model, port and key, the cards (nvidia-smi numbers through
+    CUDA_VISIBLE_DEVICES in PCI order; several: pipeline stages with --devices), lanes and context."""
+    c = _ninfer_cfg(d, cfg)
+    model = str(c.get("model") or cfg[len("ninfer-"):-len(".json")])
+    if model not in NINFER_X.models:
+        raise UpdateError(f"ninfer: unbekanntes Modell {model!r} in {cfg}")
+    cards = gpus or ",".join(str(g) for g in (c.get("gpu") or []))
+    if not cards:  # without a choice CUDA starts on card 0, which may be no V100
+        raise UpdateError("ninfer: bitte die V100 anhaken, auf denen es laufen soll")
+    n = len([g for g in cards.split(",") if g != ""])
+    ctx = 0
+    args = [str(a) for a in (c.get("args") or [])]
+    for i, a in enumerate(args[:-1]):
+        if a == "--max-context" and args[i + 1].isdigit():
+            ctx = int(args[i + 1])
+    nvcc = _cuda12_nvcc()
+    lines = [f"NINFER_MODEL_KEY={model}", "NINFER_HOST=127.0.0.1", f"NINFER_PORT={port}", f"NINFER_API_KEY={key}",
+             "CUDA_DEVICE_ORDER=PCI_BUS_ID", f"CUDA_VISIBLE_DEVICES={cards}",
+             f"NINFER_DEVICES={','.join(str(i) for i in range(n)) if n > 1 else ''}",
+             f"NINFER_CONCURRENCY={parse_parallel(parallel) or ''}", f"NINFER_CONTEXT={ctx or ''}",
+             f"LD_LIBRARY_PATH={nvcc.parent.parent / 'lib64' if nvcc else ''}"]
+    # an empty value is not "unset" for every variable (CUDA_VISIBLE_DEVICES= hides every card): left out
+    return "\n".join(ln for ln in lines if not ln.endswith("=")) + "\n"
+
+
+def _ninfer_build(conf: dict, d: Path, x: "Ext") -> None:
+    """ninfer for the V100 from source (the prebuilt archive wants FFmpeg 6 and CUDA 12.8's libraries, which
+    newer Ubuntu no longer has): its build tools and libraries, CUDA 12.9 (sm_70), then scripts/v100_build.sh as the
+    engine's user."""
+    if shutil.which("apt-get"):
+        _strata_log("installiere die Bauwerkzeuge und Bibliotheken (cmake, ninja, FFmpeg, zstd, curl)", x)
+        r = subprocess.run(["apt-get", "install", "-y", "--no-install-recommends", *NINFER_APT], capture_output=True,
+                           text=True, env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"})
+        if r.returncode:
+            raise UpdateError(f"apt-get install: {(r.stderr or r.stdout).strip()[-300:]}")
+    env = strata_cuda12_env(x)
+    nvcc = Path(env["STRATA_NVCC"])
+    benv = {"CUDACXX": str(nvcc), "CUDAToolkit_ROOT": str(nvcc.parent.parent),
+            "PATH": f"{nvcc.parent}:/usr/local/bin:/usr/bin:/bin"}
+    if env.get("CUDAHOSTCXX"):
+        benv["CUDAHOSTCXX"] = env["CUDAHOSTCXX"]
+    _strata_run_job(conf, d, ["bash", "scripts/v100_build.sh", "ninfer-serve"], "Bau von ninfer", benv, x=x, hours=4)
 
 
 def _maya_run_config(conf: dict, d: Path, cfg: str, parallel: int) -> str:
@@ -6129,6 +6213,10 @@ def _run_as(user: str, cmd: list[str], **kw) -> subprocess.CompletedProcess:
                           extra_groups=os.getgrouplist(user, pw.pw_gid), **kw)
 
 
+class _Done(Exception):
+    """A request finished early (nothing more to run)."""
+
+
 def strata_apply_request(x: Optional["Ext"] = None) -> None:
     """myrmid-<engine>-request.service (root): carries out the host's request."""
     x = _cx(x)
@@ -6156,13 +6244,18 @@ def strata_apply_request(x: Optional["Ext"] = None) -> None:
             if gpus and not STRATA_GPU_RE.match(gpus):
                 raise UpdateError(f"ungültige GPU-Auswahl {gpus!r}")
             for other in EXTS.values():  # one engine of its own at a time: both want (nearly) all of the VRAM
+                if "ninfer" in (x.kind, other.kind):
+                    continue  # ninfer runs on the cards it is given (its V100s), beside the others
                 if other is not x and strata_conf(other) and strata_state(0, other) in ("active", "activating"):
                     log(f"{other.label}: stopping it ({x.label} starts)")
                     _systemctl("stop", other.unit)
             _strata_unit_current(x)
             par = parse_parallel(req.get("parallel"))
-            run_cfg = cfg if x.parallel_cli else _maya_run_config(conf, d, cfg, par)
-            want = _strata_env_text(run_cfg, port, key, gpus, par if x.parallel_cli else 0, x)
+            if x.kind == "ninfer":
+                want = _ninfer_env_text(conf, d, cfg, port, key, gpus, par)
+            else:
+                run_cfg = cfg if x.parallel_cli else _maya_run_config(conf, d, cfg, par)
+                want = _strata_env_text(run_cfg, port, key, gpus, par if x.parallel_cli else 0, x)
             try:
                 same = x.env.read_text() == want
             except OSError:
@@ -6186,7 +6279,10 @@ def strata_apply_request(x: Optional["Ext"] = None) -> None:
             _systemctl("stop", x.unit)
             res["running"] = None
         elif act == "update":
-            if x.kind == "maya":  # Maya's way: git pull, then setup.sh (builds what changed; the model stays)
+            if x.kind == "ninfer":
+                _strata_run_job(conf, d, ["git", "pull", "--ff-only"], "git pull", x=x)
+                _ninfer_build(conf, d, x)
+            elif x.kind == "maya":  # Maya's way: git pull, then setup.sh (builds what changed; the model stays)
                 _strata_run_job(conf, d, ["git", "pull", "--ff-only"], "git pull", x=x)
                 env = strata_cuda12_env(x) if nvidia_old_gpus() else {}
                 _strata_run_job(conf, d, ["sh", "./setup.sh", "--no-start", "--yes"] + _maya_cuda_args(env), "Update",
@@ -6212,6 +6308,22 @@ def strata_apply_request(x: Optional["Ext"] = None) -> None:
                     raise UpdateError("ungültiges Modell oder ungültige Familie")
                 _strata_log(f"richte ein weiteres Modell ein: {fam + ' ' if fam else ''}{mod}", x)
             ctx_arg = ["--context", str(ctx)] if ctx else []
+            if x.kind == "ninfer":  # no setup of its own: download the model, or note context and cards
+                if add:
+                    if mod not in x.models:
+                        raise UpdateError(f"ninfer kennt das Modell {mod!r} nicht")
+                    _strata_run_job(conf, d, ["bash", "scripts/download-model.sh", mod], f"Download {mod}", x=x,
+                                    hours=10)
+                    cfg = f"ninfer-{mod}.json"
+                data = _ninfer_cfg(d, cfg) if not add else {}
+                data["model"] = data.get("model") or (mod if add else cfg[len("ninfer-"):-len(".json")])
+                if ctx:
+                    data["args"] = ["--max-context", str(ctx)]
+                if gpus:
+                    data["gpu"] = [int(g) for g in gpus.split(",")]
+                _ninfer_write_cfg(conf, d, cfg, data)
+                _strata_write_info(conf, x=x, catalog=add)
+                raise _Done()
             sel = [int(g) for g in gpus.split(",")] if gpus else []
             old = set(nvidia_old_gpus()) & set(sel or nvidia_old_gpus())
             env = {}
@@ -6242,6 +6354,8 @@ def strata_apply_request(x: Optional["Ext"] = None) -> None:
             _strata_run_job(conf, d, cmd, "Einrichtung", env, x=x, hours=10 if add else 3)
             _strata_write_info(conf, x=x, catalog=True)  # the new settings (and configuration) for the card
 
+    except _Done:
+        pass
     except (UpdateError, OSError, ValueError, KeyError) as e:
         res.update(ok=False, error=str(e))
         log(f"{x.label}: {act} failed: {e}")
@@ -6566,7 +6680,10 @@ def strata_setup(args, x: Optional["Ext"] = None) -> None:
     if user == "root":
         die(f"{x.label} soll nicht als root laufen: --user <name> angeben")
     py = _strata_work(d) / ".venv" / "bin" / "python"
-    if not py.exists() and not (d / ".venv" / "bin" / "python").exists():
+    if x.kind == "ninfer":
+        if not list((d / "build-v100").glob("**/ninfer-serve")):
+            die(f"ninfer ist in {d} noch nicht gebaut: sudo myrmid ninfer install --user {user}")
+    elif not py.exists() and not (d / ".venv" / "bin" / "python").exists():
         die(f"{py} fehlt: {x.label} einmal mit ./setup.sh einrichten")
     old = UNIT_DIR / f"{x.key}.service"
     extra = _strata_old_unit_env(old)
@@ -6634,7 +6751,25 @@ def strata_install(args, x: Optional["Ext"] = None) -> None:
         print(f"Hole {x.label} nach {d} ...")
         if as_user(["git", "clone", x.repo, str(d)], d.parent):
             die("git clone ist fehlgeschlagen")
-    if not args.no_setup:
+    if not args.no_setup and x.kind == "ninfer":
+        # no setup.sh: build for the V100, fetch the model, note it as ninfer-<model>.json
+        conf0 = {"dir": str(d), "user": user}
+        model = getattr(args, "model", None) or x.default_model
+        if model not in x.models:
+            die(f"unbekanntes Modell {model}: {', '.join(x.models)}")
+        print(f"\nninfer bauen (CUDA 12.9 für die Tesla V100, 20 bis 60 Minuten) und {model} laden ({x.size}) ...\n")
+        try:
+            _ninfer_build(conf0, d, x)
+            if not (d / f"ninfer-{model}.json").is_file():
+                _strata_run_job(conf0, d, ["bash", "scripts/download-model.sh", model], f"Download {model}", x=x,
+                                hours=10)
+                data = {"model": model}
+                if getattr(args, "context", None):
+                    data["args"] = ["--max-context", str(args.context)]
+                _ninfer_write_cfg(conf0, d, f"ninfer-{model}.json", data)
+        except UpdateError as e:
+            die(f"ninfer: {e} (Protokoll: {x.update_log})")
+    elif not args.no_setup:
         size = x.size
         print(f"\n{x.label}-Einrichtung (setup.sh, als {user}): Modell, Speicherort und Einstellungen wählen. "
               f"Das Modell wird heruntergeladen ({size}); {x.label} startet danach nicht, das macht MyrmidLM.\n")
@@ -11193,7 +11328,7 @@ class HostManager:
                               **{k: st.get(k) for k in ("state", "error", "assignment", "model", "ctx",
                                                        "estimate_tps", "progress", "models", "stats", "layout",
                                                        "gpus", "layout_owner", "slot", "gpu", "switching", "tune_job", "tuned", "groups", "group", "nv_index",
-                                                       "note", "snapshots", "rollback", "engine", "strata", "strata_install", "maya", "maya_install", "polystrata", "polystrata_install", "spec_info",
+                                                       "note", "snapshots", "rollback", "engine", "strata", "strata_install", "maya", "maya_install", "polystrata", "polystrata_install", "ninfer", "ninfer_install", "spec_info",
                                                        "embed", "image")},
                               "busy": (st.get("metrics") or {}).get("requests_processing"),
                               "waiting": (st.get("metrics") or {}).get("requests_deferred")})
@@ -12018,7 +12153,8 @@ def main() -> None:
     for key, label, url, example in (("strata", "Strata", "github.com/Niko1221/Strata", "IQ3_S"),
                                       ("maya", "Project Maya", "github.com/mw00/project-maya", "glm-maya-s"),
                                       ("polystrata", "PolyStrata", "github.com/simplexai-labs/PolyStrata",
-                                       "qwen36:UD-Q4_K_M")):
+                                       "qwen36:UD-Q4_K_M"),
+                                      ("ninfer", "ninfer", "github.com/ashalliants/ninfer-3090", "qwen38-27b")):
         st = sub.add_parser(key, help=f"{label} as a host's engine: install or setup (once, sudo), status",
                             description=f"install: clone {label} ({url}) into the user's home, run its setup.sh as "
                                         "that user (choose the model there), then do what setup does. "

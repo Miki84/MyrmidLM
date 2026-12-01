@@ -1654,6 +1654,10 @@ const EXT_META = {
     modelText: (v) => ({ "qwen36:UD-Q4_K_M": "Qwen3.6-35B-A3B UD-Q4_K_M", "qwen36:UD-Q3_K_M": "Qwen3.6-35B-A3B UD-Q3_K_M", "inkling:UD-Q4_K_XL": "Inkling 2 Mini UD-Q4_K_XL", "inkling:UD-Q3_K_XL": "Inkling 2 Mini UD-Q3_K_XL", "gemma4:UD-Q4_K_M": "Gemma 4 26B-A4B UD-Q4_K_M", "lfm25:UD-Q4_K_XL": "LFM2.5-24B-A2B UD-Q4_K_XL", "flint:UD-Q4_K_XL": "Flint 40B-A2.5B UD-Q4_K_XL (Coding)", "tiel:UD-Q4_K_XL": "Tiel Coder 35B-A3B UD-Q4_K_XL", "ornith:APEX-I-QUALITY": "Ornith 1.5 APEX-I-QUALITY", "kolibri:Q4_K_M": "Kolibri 1 Q4_K_M (Deutsch)", "minicpmv:Q4_K_M": "MiniCPM-V 4.7 Q4_K_M (Bilder)", "groot:Q4_K_M": "Groot 19B-A3B Q4_K_M", "qwen:IQ3_S": "Qwen3.8-Flash-Next IQ3_S", "glm:3.0BIT": "GLM 5.3 Flash 3-Bit (114 GB)", "glm:REAP50-Q3_K_M": "GLM 5.3 Flash REAP50 Q3_K_M (79 GB)", "glm:UD-IQ2_XXS": "GLM 5.3 Flash UD-IQ2_XXS", "deepseek:UD-IQ2_XXS": "DeepSeek V4 Flash UD-IQ2_XXS (91 GB)" })[v] || v,
     confirm: "\n\nDie meisten PolyStrata-Modelle laufen auf einer oder zwei NVIDIA-Karten; laut PolyStrata sind sie noch experimentell.",
     install: "Klont PolyStrata (Strata mit eigener Engine für viele weitere Modelle) in den Home-Ordner des Benutzers, richtet es ohne Rückfragen ein und bindet es ein. Danach gibt es hier die Engine-Auswahl; weitere Modelle über „Weiteres PolyStrata-Modell einrichten“." },
+  ninfer: { label: "ninfer", size: "18–45 GB je nach Modell", model: "qwen38-27b", what: "eigener Server für Qwen3.8 auf der Tesla V100 (32 GB, 16 GB ungetestet)",
+    modelText: (v) => ({ "qwen38-27b": "Qwen3.8-27B (18 GB, MTP)", "qwen38-27b-qad": "Qwen3.8-27B NVFP4 QAD (19 GB)", "qwen36-35b-a3b": "Qwen3.6-35B-A3B (Bilder)", "qwen38-flash-next": "Qwen3.8-Flash-Next IQ2_XS (≈64 GB RAM)", "qwen38-flash-next-iq3": "Qwen3.8-Flash-Next UD-IQ3_XXS" })[v] || v,
+    confirm: "\n\nninfer wird dafür mit CUDA 12.9 für die Tesla V100 gebaut (20 bis 60 Minuten). Es läuft nur auf V100-Karten: bei den GPUs nur V100 anhaken.",
+    install: "Klont ninfer in den Home-Ordner des Benutzers, installiert die Bauwerkzeuge, baut es mit CUDA 12.9 für die Tesla V100 (sm_70) und lädt das Modell. Danach gibt es hier die Engine-Auswahl; ninfer läuft neben Strata/Maya auf den V100, die Sie ihm geben (am besten über GPU-Gruppen). Bau-Protokoll: <code>/var/log/myrmid/ninfer-update.log</code>." },
 };
 // the GPUs ticked in the card belong to the engine chosen there: only then are they this engine's choice
 function engine_gpus_ok(card, k) { return ((card.querySelector('select[name="engine"]') || {}).value || "") === k; }
@@ -1738,10 +1742,14 @@ function renderHosts(s) {
     const pickedSet = strataFixed ? new Set(String(xe.fixed_gpu || "").split(",")) : sSet;
     const oldPicked = xe ? (xe.old_gpus || []).filter((i) => pickedSet.has(String(i))) : [];
     const sameGpus = !sDefault || !sSet.size || [...sSet].sort().join(",") === String(sDefault).split(",").sort().join(",");
-    const gpuRoleNote = xe && !strataFixed && engine !== "maya" && !sameGpus
+    const gpuRoleNote = xe && !strataFixed && engine !== "maya" && engine !== "ninfer" && !sameGpus
       ? `<div class="wide note">Andere GPUs als in der Konfiguration (GPU ${esc(sDefault)}): ${M.label} startet damit, nutzt dann aber nicht die Rollen (Main, Helper), die sein Setup festgelegt hat. Besser unter „${M.label}-Einstellungen“ auf <b>Übernehmen</b> klicken: richtet die Konfiguration mit diesen GPUs neu ein.</div>` : "";
-    const strataOldWarn = (engine === "strata" || engine === "polystrata") && oldPicked.length && sSet0.cuda !== 12
-      ? `<div class="wide note warn-text">GPU ${oldPicked.join(", ")} ist älter als RTX 20 (z. B. Tesla V100): Strata braucht dafür seine CUDA-12-Engine, die Konfiguration ${esc(sCfgName)} nutzt aber CUDA 13 und würde nicht laden („no kernel image“). Unter „${M.label}-Einstellungen“ auf <b>Übernehmen</b> klicken: richtet sie mit den angehakten GPUs und CUDA 12 neu ein.</div>` : "";
+    const ninferWarn = engine === "ninfer" ? (() => {
+      const bad = nvGpus.filter((g) => (strataFixed ? new Set(String(xe.fixed_gpu || "").split(",")) : sSet).has(String(g.index)) && !/V100/i.test(g.name || ""));
+      return bad.length ? `<div class="wide note warn-text">ninfer ist nur für die Tesla V100 gebaut (sm_70): GPU ${bad.map((g) => g.index).join(", ")} ist keine V100 und startet damit nicht.</div>` : "";
+    })() : "";
+    const strataOldWarn = ninferWarn + ((engine === "strata" || engine === "polystrata") && oldPicked.length && sSet0.cuda !== 12
+      ? `<div class="wide note warn-text">GPU ${oldPicked.join(", ")} ist älter als RTX 20 (z. B. Tesla V100): Strata braucht dafür seine CUDA-12-Engine, die Konfiguration ${esc(sCfgName)} nutzt aber CUDA 13 und würde nicht laden („no kernel image“). Unter „${M.label}-Einstellungen“ auf <b>Übernehmen</b> klicken: richtet sie mit den angehakten GPUs und CUDA 12 neu ein.</div>` : "");
     const addModel = (k) => {
       const cat = x[k].catalog || {}, fams = Object.keys(cat);
       if (!fams.length) return "";
