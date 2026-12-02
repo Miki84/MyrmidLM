@@ -4408,6 +4408,212 @@ def request_role(role: str) -> dict:
     return {"ok": True, "role": role}
 
 
+# ── Power limits of the NVIDIA cards ───────────────────────────────────────
+#
+# The host card shows each card's limit (nvidia-smi -pl) and sets it through
+# the root helper (action "gpu-power"). The wanted limits are kept by PCI
+# address in /etc/myrmid/gpu-power.json; myrmid-gpu-power.service (oneshot,
+# at boot) sets them again: the driver forgets them on every start.
+
+GPU_POWER_UNIT = "myrmid-gpu-power.service"
+_GPU_POWER_CACHE: dict = {"at": 0.0, "cards": []}
+
+
+def gpu_power_conf_path() -> Path:
+    return UPDATE_CONF.parent / "gpu-power.json"
+
+
+def gpu_power_saved() -> dict[str, int]:
+    try:
+        raw = json.loads(gpu_power_conf_path().read_text()).get("limits") or {}
+        return {str(k).lower(): int(v) for k, v in raw.items() if v}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}
+
+
+def gpu_power_cards(fresh: bool = False) -> list[dict]:
+    """Each NVIDIA card's power limits (W), as nvidia-smi numbers them; cached a little (the host card polls)."""
+    if not fresh and time.time() - _GPU_POWER_CACHE["at"] < 20:
+        return _GPU_POWER_CACHE["cards"]
+    cards: list[dict] = []
+    if shutil.which("nvidia-smi"):
+        try:
+            res = subprocess.run(
+                ["nvidia-smi", "--query-gpu=index,pci.bus_id,name,power.limit,power.default_limit,"
+                 "power.min_limit,power.max_limit,power.draw", "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=10).stdout
+            for line in res.strip().splitlines():
+                f = [x.strip() for x in line.split(",")]
+                if len(f) < 8:
+                    continue
+                cards.append({"index": int(f[0]), "bus": f[1].lower(), "name": f[2], "limit_w": _num(f[3]),
+                              "default_w": _num(f[4]), "min_w": _num(f[5]), "max_w": _num(f[6]),
+                              "draw_w": _num(f[7])})
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+    _GPU_POWER_CACHE.update(at=time.time(), cards=cards)
+    return cards
+
+
+def gpu_power_info() -> dict:
+    """For the host card: the cards, what is saved, and whether this PC can set it from the dashboard."""
+    saved = gpu_power_saved()
+    cards = [{**c, "saved_w": saved.get(c["bus"])} for c in gpu_power_cards()]
+    return {"cards": cards, "possible": UPDATE_HELPER.exists() and os.access(RUN_DIR, os.W_OK),
+            "service": (UNIT_DIR / GPU_POWER_UNIT).exists(),
+            # the one-off unit suggested before MyrmidLM could do this would fight with ours
+            "foreign": (UNIT_DIR / "gpu-powerlimit.service").exists()}
+
+
+def _gpu_power_set(bus: str, watts: int) -> str:
+    """Sets one card (root); returns an error text or ""."""
+    subprocess.run(["nvidia-smi", "-i", bus, "-pm", "1"], capture_output=True, text=True, timeout=30)
+    r = subprocess.run(["nvidia-smi", "-i", bus, "-pl", str(watts)], capture_output=True, text=True, timeout=30)
+    return "" if r.returncode == 0 else (r.stderr or r.stdout).strip()[-200:] or f"nvidia-smi exit {r.returncode}"
+
+
+def gpu_power_apply() -> list[str]:
+    """At boot (myrmid-gpu-power.service): sets the saved limits again. Cards no longer there are skipped."""
+    errors: list[str] = []
+    cards = {c["bus"]: c for c in gpu_power_cards(fresh=True)}
+    for bus, w in gpu_power_saved().items():
+        c = cards.get(bus)
+        if not c:
+            log(f"Power limit: no card at {bus} (left out)")
+            continue
+        err = _gpu_power_set(bus, w)
+        log(f"Power limit: GPU {c['index']} {c['name']} -> {w} W" + (f" failed: {err}" if err else ""))
+        if err:
+            errors.append(f"GPU {c['index']}: {err}")
+    return errors
+
+
+def _gpu_power_unit_text() -> str:
+    return f"""[Unit]
+Description=MyrmidLM: power limits of the NVIDIA cards (set in the dashboard, kept in {gpu_power_conf_path()})
+After=nvidia-persistenced.service systemd-modules-load.service
+Before=myrmid-host.service myrmid-worker.service myrmid-server.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart={PREFIX / "current" / "bin" / "myrmid"} gpu-power apply
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def gpu_power_apply_request(req: dict) -> dict:
+    """The dashboard's power limits (root): {"limits": {pci-address: watts, or 0/None = back to the default}}."""
+    want = req.get("limits")
+    if not isinstance(want, dict) or not want:
+        raise UpdateError("power limit: no cards given")
+    cards = {c["bus"]: c for c in gpu_power_cards(fresh=True)}
+    saved = gpu_power_saved()
+    errors: list[str] = []
+    for bus, w in want.items():
+        bus = str(bus).lower()
+        c = cards.get(bus)
+        if not c:
+            raise UpdateError(f"power limit: no NVIDIA card at {bus}")
+        try:
+            w = int(round(float(w))) if w not in (None, "", 0, "0") else 0
+        except (TypeError, ValueError):
+            raise UpdateError(f"power limit: not a number: {w!r}")
+        if w and c["min_w"] is not None and c["max_w"] is not None and not c["min_w"] <= w <= c["max_w"]:
+            raise UpdateError(f"power limit GPU {c['index']}: {w} W is outside {c['min_w']:.0f}-{c['max_w']:.0f} W")
+        target = w or int(round(c["default_w"] or 0))
+        if not target:
+            raise UpdateError(f"power limit GPU {c['index']}: this card can't be limited")
+        err = _gpu_power_set(bus, target)
+        if err:
+            errors.append(f"GPU {c['index']}: {err}")
+            continue
+        if w and w != c["default_w"]:
+            saved[bus] = w
+        else:
+            saved.pop(bus, None)
+        log(f"Power limit: GPU {c['index']} {c['name']} -> {target} W" + ("" if w else " (default)"))
+    p = gpu_power_conf_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps({"limits": saved}, indent=1) + "\n")
+    os.chmod(p, 0o644)
+    unit = UNIT_DIR / GPU_POWER_UNIT
+    if saved:
+        unit.write_text(_gpu_power_unit_text())
+        _systemctl("daemon-reload")
+        _systemctl("enable", GPU_POWER_UNIT)
+    elif unit.exists():
+        _systemctl("disable", GPU_POWER_UNIT)
+        unit.unlink()
+        _systemctl("daemon-reload")
+    _GPU_POWER_CACHE["at"] = 0.0
+    if errors:
+        raise UpdateError("power limit: " + "; ".join(errors))
+    return {"ok": True, "limits": saved}
+
+
+def cmd_gpu_power(args) -> None:
+    if args.what == "status":
+        cards = gpu_power_info()["cards"]
+        if not cards:
+            die("no NVIDIA card found (nvidia-smi)")
+        for c in cards:
+            rng = f"{c['min_w']:.0f}-{c['max_w']:.0f} W" if c["min_w"] is not None and c["max_w"] is not None else "?"
+            lim = f"{c['limit_w']:.0f} W" if c["limit_w"] is not None else "?"
+            print(f"GPU {c['index']} {c['name']} ({c['bus']}): limit {lim}, range {rng}, "
+                  f"default {c['default_w'] or 0:.0f} W" + (f", saved {c['saved_w']} W" if c["saved_w"] else ""))
+        print(f"Boot service {GPU_POWER_UNIT}: {'on' if _unit_enabled(GPU_POWER_UNIT) else 'off'}")
+        return
+    if os.geteuid() != 0:
+        die("power limits need root: run it with sudo")
+    try:
+        if args.what == "apply":
+            errors = gpu_power_apply()
+            if errors:
+                die("; ".join(errors))
+            return
+        if args.gpu is None or args.watts is None:
+            die("myrmid gpu-power set GPU WATT (0 = the card's default)")
+        cards = gpu_power_cards(fresh=True)
+        c = next((c for c in cards if args.gpu.lower() in (str(c["index"]), c["bus"])), None)
+        if not c:
+            die(f"no NVIDIA card {args.gpu}: myrmid gpu-power status lists them")
+        gpu_power_apply_request({"limits": {c["bus"]: args.watts}})
+        print(f"GPU {c['index']} {c['name']}: " + (f"{args.watts} W, kept across reboots" if args.watts not in ("0", "")
+                                                    else "back to the default"))
+    except UpdateError as e:
+        die(str(e))
+
+
+def request_gpu_power(body: dict) -> dict:
+    """The host's /power (from the master): hands the limits to the root helper and waits a moment for it."""
+    limits = body.get("limits")
+    if not isinstance(limits, dict) or not limits:
+        return {"ok": False, "error": "keine Karte angegeben"}
+    res = request_update({"action": "gpu-power", "limits": limits})
+    if not res.get("ok"):
+        return res
+    for _ in range(40):  # nvidia-smi takes a second or two per card
+        time.sleep(0.25)
+        if not Path(UPDATE_REQUEST).exists():
+            break
+    time.sleep(0.5)
+    _GPU_POWER_CACHE["at"] = 0.0
+    cards = {c["bus"]: c for c in gpu_power_cards(fresh=True)}
+    wrong = []
+    for b, w in limits.items():
+        c, w = cards.get(str(b).lower()), _num(str(w or 0)) or 0
+        target = w or (c or {}).get("default_w")
+        if c and target and c["limit_w"] is not None and abs(c["limit_w"] - target) > 1:
+            wrong.append(f"GPU {c['index']}")
+    if wrong:
+        return {"ok": False, "error": f"Power-Limit nicht übernommen ({', '.join(wrong)}): "
+                                      "Details mit journalctl -u myrmid-update-request"}
+    return {"ok": True}
+
+
 # ── Updates ──────────────────────────────────────────────────────────────────
 #
 # Releases are the git tags vX.Y.Z of the MyrmidLM repo (llama.cpp moves only
@@ -4444,7 +4650,7 @@ SERVICES = ("myrmid-server", "myrmid-worker", "myrmid-host")
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 RELEASE_RE = re.compile(r"^(\d+\.\d+\.\d+|main-[0-9a-f]{7,40})$")
 UPDATE_ACTIONS = ("check", "prepare", "activate", "rollback", "auto", "strata-install", "maya-install",
-                  "polystrata-install", "ninfer-install")
+                  "polystrata-install", "ninfer-install", "gpu-power")
 UPDATE_HEALTH_S = 30  # services must stay up this long after a switch
 UPDATE_SELF_AFTER_S = 7 * 86400  # a worker whose master never asks switches itself after a week
 MIN_BUILD_FREE_GB = 3
@@ -4880,6 +5086,8 @@ def update_apply_request() -> dict:
     log(f"Update request: {action} {version or ''}".rstrip())
     if action in ("strata-install", "maya-install", "polystrata-install", "ninfer-install"):
         return strata_install_start(req, EXTS[action.split("-")[0]])
+    if action == "gpu-power":
+        return gpu_power_apply_request(req)
     if action == "check":
         return update_check()
     if action == "prepare":
@@ -4941,7 +5149,7 @@ def request_update(body: dict) -> dict:
         return {"ok": False, "error": "a request is still running"}
     tmp = Path(f"{UPDATE_REQUEST}.tmp")
     tmp.write_text(json.dumps({"action": action, "version": version, "value": bool(body.get("value")),
-                               **{k: body[k] for k in ("user", "model", "context", "kv") if k in body}}))
+                               **{k: body[k] for k in ("user", "model", "context", "kv", "limits") if k in body}}))
     tmp.replace(UPDATE_REQUEST)
     return {"ok": True}
 
@@ -7033,6 +7241,8 @@ class HostAgent:
             st.update(node.layout_info())
             st["layout_owner"] = bool(node.agents) and node.agents[0] is self
             if st["layout_owner"]:
+                if has_nvidia():
+                    st["power"] = gpu_power_info()
                 st["embed"] = node.embed.status()
                 st["image"] = node.image.status()
         return st
@@ -8490,7 +8700,8 @@ class HostNode:
                 posts.update({f"{prefix}/assign": a.assign, f"{prefix}/unload": a.unload, f"{prefix}/tune": a.tune,
                               f"{prefix}/sleep": a.sleep, f"{prefix}/strata": a.strata})
         posts.update({"/layout": self.set_layout, "/role": lambda body: request_role(str(body.get("role") or "")),
-                      "/update": request_update, "/embed": self.set_embed, "/image": self.set_image})
+                      "/update": request_update, "/embed": self.set_embed, "/image": self.set_image,
+                      "/power": request_gpu_power})
         gets["/embed"] = self.embed.status
         gets["/image"] = self.image.status
         # the handler holds these dicts: change them in place
@@ -11196,6 +11407,16 @@ class HostManager:
             if res.get("error"):
                 return {**self.info(), "error": res["error"]}
             return self.info()
+        if body.get("power"):
+            h = dict(self.hosts[hid], path="")  # the PC's first host speaks for its cards
+            try:
+                res = self._call(h, "/power", {"limits": body["power"]}, timeout=30)
+            except Exception as e:  # noqa: BLE001
+                return {**self.info(), "error": f"Power-Limit: {e}"}
+            if not res.get("ok"):
+                return {**self.info(), "error": res.get("error") or "Power-Limit fehlgeschlagen"}
+            log(f"Host {self.hosts[hid]['name']}: power limits {body['power']}")
+            return self.info()
         if body.get("strata"):
             try:
                 res = self._call(self.hosts[hid], "/strata",
@@ -11329,7 +11550,7 @@ class HostManager:
                                                        "estimate_tps", "progress", "models", "stats", "layout",
                                                        "gpus", "layout_owner", "slot", "gpu", "switching", "tune_job", "tuned", "groups", "group", "nv_index",
                                                        "note", "snapshots", "rollback", "engine", "strata", "strata_install", "maya", "maya_install", "polystrata", "polystrata_install", "ninfer", "ninfer_install", "spec_info",
-                                                       "embed", "image")},
+                                                       "embed", "image", "power")},
                               "busy": (st.get("metrics") or {}).get("requests_processing"),
                               "waiting": (st.get("metrics") or {}).get("requests_deferred")})
                 if h.get("error"):
@@ -12184,6 +12405,16 @@ def main() -> None:
     up.add_argument("version", nargs="?", help="release (e.g. 1.2.0); for auto: on or off")
     up.add_argument("--json", action="store_true")
     up.set_defaults(fn=cmd_update)
+
+    gp = sub.add_parser("gpu-power", help="power limits of the NVIDIA cards (set and apply need sudo)",
+                        description="status: each card's limit, its range and what is saved. "
+                                    "set GPU WATT: limit a card (its nvidia-smi number or PCI address; 0 = default) "
+                                    "and keep it across reboots (myrmid-gpu-power.service). apply: set the saved "
+                                    "limits again (the service does this at boot).")
+    gp.add_argument("what", nargs="?", default="status", choices=("status", "set", "apply"))
+    gp.add_argument("gpu", nargs="?")
+    gp.add_argument("watts", nargs="?")
+    gp.set_defaults(fn=cmd_gpu_power)
 
     args = ap.parse_args()
     if getattr(args, "extra", None) and args.extra[:1] == ["--"]:

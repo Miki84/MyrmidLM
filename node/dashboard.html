@@ -436,6 +436,9 @@
 .strata-set { border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; }
 .strata-set summary { cursor: pointer; font-size: .9rem; }
 .strata-set .kv { align-items: flex-end; gap: 10px; flex-wrap: wrap; }
+.power-set { border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; margin-top: 6px; }
+.power-set summary { cursor: pointer; font-size: .9rem; }
+.power-set .power-card { justify-content: space-between; gap: 10px; flex-wrap: wrap; align-items: center; }
 table.req td.why { max-width: 260px; white-space: normal; font-size: .85rem; color: var(--muted, #6b7280); }
 table.req tr.bg-task td { opacity: .72; }
   .switch-row { display: flex; align-items: center; gap: 8px; font-size: .92rem; }
@@ -1817,8 +1820,20 @@ function renderHosts(s) {
       x.effort ? "Denkstufe " + esc(x.effort) : "",
       x.sleep_min ? `schläft nach ${x.sleep_min} Min.` : "",
       (x.embed || {}).model ? "Embeddings" : "", (x.image || {}).model ? "Bilder" : "",
+      pwCards.some((c) => c.saved_w) ? "Power-Limit" : "",
       exts.length ? "Engines: llama.cpp, " + exts.map((k) => EXT_META[k].label).join(", ") : "", ...Object.keys(EXT_META).filter((k) => !x[k] && (x[k + "_install"] || {}).running).map((k) => EXT_META[k].label + " wird installiert"),
     ].filter(Boolean).join(" · ")}</span>`;
+    const pw = x.layout_owner && !x.asleep ? x.power : null;
+    const pwCards = pw ? (pw.cards || []).filter((c) => c.limit_w != null && c.max_w != null && c.min_w != null && c.max_w > c.min_w) : [];
+    const pwW = (v) => v == null ? "–" : `${nf(v, 0)} W`;
+    const powerRow = !pwCards.length ? "" : `<details class="wide power-set"${hostOpen[x.id + ":pw"] || Object.keys(e).some((k) => k.startsWith("pw_")) ? " open" : ""}><summary>Power-Limit der GPUs <span class="note">${pwCards.map((c) => `GPU ${c.index} ${pwW(c.limit_w)}${c.saved_w ? " (dauerhaft)" : ""}`).join(" · ")}</span></summary>
+        <div class="note">Begrenzt die Leistungsaufnahme je Karte (nvidia-smi -pl). Weniger Watt kostet bei der Token-Erzeugung meist wenig Tempo, entlastet aber Netzteil und Kühlung. Ein gesetztes Limit bleibt über Neustarts erhalten (Dienst <code>myrmid-gpu-power</code>); „Standard“ nimmt es zurück.${pw.service ? "" : " Noch ist kein Limit dauerhaft gespeichert."}</div>
+        ${pw.foreign ? `<div class="note warn-text">Auf diesem PC gibt es noch den von Hand angelegten Dienst <code>gpu-powerlimit.service</code>. Er setzt beim Start seine eigenen Werte. Bitte entfernen: <code>sudo systemctl disable --now gpu-powerlimit && sudo rm /etc/systemd/system/gpu-powerlimit.service</code></div>` : ""}
+        ${!pw.possible ? `<div class="note">Dieser PC kann das noch nicht aus dem Dashboard: einmal <code>install.sh</code> ausführen, oder auf dem PC <code>sudo myrmid gpu-power set GPU WATT</code>.</div>` : ""}
+        ${pwCards.map((c) => `<div class="kv power-card"><span>GPU ${c.index}: ${esc(c.name)} <span class="note">jetzt ${pwW(c.limit_w)}, zieht ${pwW(c.draw_w)} · erlaubt ${pwW(c.min_w)} bis ${pwW(c.max_w)}, Standard ${pwW(c.default_w)}${c.saved_w ? " · dauerhaft gespeichert" : ""}</span></span>
+          ${pw.possible ? `<label class="inline"><input class="mini" name="pw_${esc(c.bus)}" data-pw-bus="${esc(c.bus)}" data-pw-min="${c.min_w}" data-pw-max="${c.max_w}" data-pw-now="${c.limit_w}" inputmode="numeric" value="${esc(String(e["pw_" + c.bus] ?? Math.round(c.limit_w)))}"> W</label>${c.saved_w || Math.abs(c.limit_w - (c.default_w || c.limit_w)) > 1 ? `<button class="btn quiet small" type="button" data-hpower-reset="${esc(c.bus)}" title="Zurück auf ${pwW(c.default_w)} und nicht mehr beim Start setzen">Standard</button>` : ""}` : ""}</div>`).join("")}
+        ${pw.possible ? `<div class="kv"><button class="btn small" type="button" data-hpower>Übernehmen und dauerhaft speichern</button></div>` : ""}
+      </details>`;
     const maintRow = `<div class="kv">${x.maintenance
         ? `<span class="note">Wartung: nicht im Routing, wird weder geweckt noch schlafen gelegt.</span><button class="btn quiet small" type="button" data-hmaint="off">Wartung beenden</button>`
         : `<button class="btn quiet small" type="button" data-hmaint="on" title="Aus dem Routing nehmen, z. B. wenn der PC aus ist">Wartungsmodus</button>`}<button class="btn quiet small" type="button" data-hremove="${esc(x.name)}" title="Den PC aus MyrmidLM entfernen, z. B. wenn es ihn nicht mehr gibt">Entfernen</button></div>`;
@@ -1835,7 +1850,7 @@ function renderHosts(s) {
       ${now}${prog}${x.error ? `<div class="note bad">${esc(x.error)}</div>` : ""}${x.note ? `<div class="note">${esc(x.note)}</div>` : ""}${hostStats(x)}${layoutRow}
       ${maintRow.replace(/<\/div>$/, "")}${roleBtn}</div>${x.asleep ? sleepRow : ""}
       <details class="host-more"${hostOpen[x.id + ":more"] ?? Object.keys(hostEdits[x.id] || {}).length > 0 ? " open" : ""}><summary>${moreSummary}</summary>
-      ${embedRow}${imageRow}${x.asleep ? "" : sleepRow}
+      ${embedRow}${imageRow}${x.asleep ? "" : sleepRow}${powerRow}
       ${x.spec_info && x.spec_info.text && !EXT_META[x.engine] ? `<div class="note">Vorausraten: ${esc(x.spec_info.text)}</div>` : ""}
       ${strataRow}${strataInstallRow}
       ${!EXT_META[x.engine] && (x.state === "ready" || x.state === "tuning" || x.tuned || x.tune_job) ? `<div class="kv"><span class="note">${esc(tuneText(x.tune_job, x.tuned) || "Autotune: misst die schnellsten Einstellungen für dieses Modell auf diesem PC.")}</span>${
@@ -1903,6 +1918,7 @@ $("hosts").addEventListener("toggle", (ev) => {
   if (ev.target.matches("details.strata-inst[data-ext]")) hostOpen[id + ":si:" + ev.target.dataset.ext] = ev.target.open;
   if (ev.target.matches("details.strata-inst[data-am]")) hostOpen[id + ":am:" + ev.target.dataset.am] = ev.target.open;
   if (ev.target.matches("details.strata-set")) hostOpen[id + ":ss"] = ev.target.open;
+  if (ev.target.matches("details.power-set")) hostOpen[id + ":pw"] = ev.target.open;
 }, true);
 $("hosts").addEventListener("click", (ev) => {
   const card = ev.target.closest(".host"); if (!card) return;
@@ -1992,6 +2008,24 @@ $("hosts").addEventListener("click", (ev) => {
       : "Beim ersten Einschalten baut dieser PC stable-diffusion.cpp (sd-server). Mit CUDA dauert das 10 bis 30 Minuten, danach lädt er das Modell. Weiter?")) return;
     if (hostEdits[id]) { delete hostEdits[id].image_model; delete hostEdits[id].image_device; delete hostEdits[id].image_engine; }
     ev.target.disabled = true; hostAction({ host: id, image: { engine, model, device } });
+  }
+  if (ev.target.matches("[data-hpower]")) {
+    const limits = {}, bad = [];
+    card.querySelectorAll("input[data-pw-bus]").forEach((inp) => {
+      const w = Number(String(inp.value).replace(",", ".").trim()), d = inp.dataset;
+      if (!Number.isFinite(w) || w < Number(d.pwMin) || w > Number(d.pwMax)) { bad.push(`${inp.value || "leer"} (erlaubt ${d.pwMin} bis ${d.pwMax} W)`); return; }
+      if (Math.abs(w - Number(d.pwNow)) >= 1) limits[d.pwBus] = Math.round(w);
+    });
+    if (bad.length) { alert("Ungültiges Power-Limit: " + bad.join(", ")); return; }
+    if (!Object.keys(limits).length) { alert("Keine Änderung: tragen Sie bei einer GPU einen anderen Wert ein."); return; }
+    Object.keys(hostEdits[card.dataset.id] || {}).filter((k) => k.startsWith("pw_")).forEach((k) => delete hostEdits[card.dataset.id][k]);
+    ev.target.disabled = true; ev.target.textContent = "wird gesetzt …";
+    hostAction({ host: card.dataset.id, power: limits });
+  }
+  if (ev.target.matches("[data-hpower-reset]")) {
+    const bus = ev.target.dataset.hpowerReset;
+    if (hostEdits[card.dataset.id]) delete hostEdits[card.dataset.id]["pw_" + bus];
+    ev.target.disabled = true; hostAction({ host: card.dataset.id, power: { [bus]: 0 } });
   }
   if (ev.target.matches("[data-hmaint]")) { ev.target.disabled = true; hostAction({ host: card.dataset.id, maintenance: ev.target.dataset.hmaint === "on" }); }
   if (ev.target.matches("[data-hwake]")) { ev.target.disabled = true; hostAction({ host: card.dataset.id, wake: true }); }
