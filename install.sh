@@ -467,6 +467,8 @@ nv_old_gen() { [[ "$1" == maxwell || "$1" == pascal || "$1" == volta ]]; }
 nvidia_driver_version() {
     local v=""
     have nvidia-smi && v="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1 || true)"
+    # without a usable card nvidia-smi prints "No devices were found" instead
+    [[ "$v" =~ ^[0-9]{3,}\. ]] || v=""
     [[ -z "$v" && -r /proc/driver/nvidia/version ]] && \
         v="$(head -1 /proc/driver/nvidia/version | grep -oE '[0-9]{3,}\.[0-9]+(\.[0-9]+)?' | head -1 || true)"
     echo "$v"
@@ -702,8 +704,17 @@ if has_vendor nvidia && [[ $RUN_DOCKER -eq 0 ]]; then
         fi
         warn "Ohne NVIDIA-Treiber wird die NVIDIA-Karte nicht genutzt."
     elif [[ "$NV_GEN" != fermi ]]; then
-        if have nvidia-smi; then ok "Treiber: $(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader | paste -sd';' -)"
-        else ok "Treiber: $(head -1 /proc/driver/nvidia/version | grep -o 'Kernel Module.*' | cut -c1-60)"; fi
+        if have nvidia-smi && nvidia-smi -L 2>/dev/null | grep -q '^GPU'; then
+            ok "Treiber: $(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader | paste -sd';' -)"
+        elif [[ -r /proc/driver/nvidia/version ]]; then
+            # The module is loaded but sees no card: wrong branch or open module
+            # for an older card, a failed init, or Secure Boot. The kernel says why.
+            warn "Der NVIDIA-Treiber ist geladen ($(head -1 /proc/driver/nvidia/version | grep -o 'Kernel Module.*' | cut -c1-60)), sieht aber keine Karte."
+            nv_log="$( (dmesg 2>/dev/null || srun dmesg 2>/dev/null || journalctl -k -b --no-pager 2>/dev/null) | grep -iE 'NVRM|nvidia' | tail -6 || true)"
+            [[ -n "$nv_log" ]] && { info "Kernel-Meldungen dazu:"; sed 's/^/        /' <<< "$nv_log"; }
+        else
+            ok "Treiber: vorhanden"
+        fi
         # An older card next to newer ones: a newer driver (or the open module)
         # runs the newer cards and silently skips the older one.
         NV_OLD_OK=0
