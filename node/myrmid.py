@@ -4650,7 +4650,7 @@ SERVICES = ("myrmid-server", "myrmid-worker", "myrmid-host")
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 RELEASE_RE = re.compile(r"^(\d+\.\d+\.\d+|main-[0-9a-f]{7,40})$")
 UPDATE_ACTIONS = ("check", "prepare", "activate", "rollback", "auto", "strata-install", "maya-install",
-                  "polystrata-install", "ninfer-install", "gpu-power")
+                  "polystrata-install", "ninfer-install", "vllm-install", "gpu-power")
 UPDATE_HEALTH_S = 30  # services must stay up this long after a switch
 UPDATE_SELF_AFTER_S = 7 * 86400  # a worker whose master never asks switches itself after a week
 MIN_BUILD_FREE_GB = 3
@@ -5084,7 +5084,7 @@ def update_apply_request() -> dict:
     if version is not None and not RELEASE_RE.match(str(version)):
         raise UpdateError(f"not a release: {version}")
     log(f"Update request: {action} {version or ''}".rstrip())
-    if action in ("strata-install", "maya-install", "polystrata-install", "ninfer-install"):
+    if action in ("strata-install", "maya-install", "polystrata-install", "ninfer-install", "vllm-install"):
         return strata_install_start(req, EXTS[action.split("-")[0]])
     if action == "gpu-power":
         return gpu_power_apply_request(req)
@@ -5778,6 +5778,9 @@ class Ext:
         p = self.env_prefix
         if self.kind == "ninfer":  # its V100 launcher, with the measured defaults; the model comes from the env file
             return "ExecStart=/bin/sh -c 'exec \"$$PWD\"/scripts/run-v100.sh \"$${NINFER_MODEL_KEY}\"'"
+        if self.kind == "vllm":  # model, port and the arguments come from the env file (VLLM_ARGS: split on purpose)
+            return ("ExecStart=/bin/sh -c 'exec \"$$PWD\"/.venv/bin/vllm serve \"$${VLLM_MODEL}\" --host 127.0.0.1 "
+                    "--port \"$${VLLM_PORT}\" $${VLLM_ARGS}'")
         cd = f"[ -f {self.subdir}/serve/server.py ] && cd {self.subdir}; " if self.subdir else ""
         par = f" $${{{p}_PARALLEL:+--parallel \"$${p}_PARALLEL\"}}" if self.parallel_cli else ""
         # the venv's python by its full path: Strata and PolyStrata run the same server.py --engine strata, and the
@@ -5852,7 +5855,30 @@ NINFER_TITLES = {"qwen38-27b": "Qwen3.8-27B", "qwen38-27b-qad": "Qwen3.8-27B (NV
                  "qwen38-flash-next-iq3": "Qwen3.8-Flash-Next (UD-IQ3_XXS)"}
 NINFER_APT = ("cmake", "ninja-build", "pkg-config", "ccache", "libavformat-dev", "libavcodec-dev", "libavutil-dev",
               "libswscale-dev", "libzstd-dev", "libcurl4-openssl-dev", "git", "curl")
-EXTS = {x.key: x for x in (STRATA_X, MAYA_X, POLY_X, NINFER_X)}
+# vLLM (github.com/vllm-project/vllm): no clone, a venv (uv) with vllm from PyPI in ~/vllm; models come from Hugging
+# Face (safetensors, AWQ/GPTQ/INT4 for Ampere). MyrmidLM keeps one vllm-<name>.json per model (Hugging Face ID,
+# context, cards, engine arguments). Several cards: tensor parallel (2, 4, 8), else pipeline stages.
+VLLM_MODELS = {
+    # key: (Hugging Face ID, title, engine arguments)
+    "qwen38-27b-int4": ("RedHatAI/Qwen3.8-27B-INT4", "Qwen3.8-27B INT4 (≈18 GB, 2 Karten à 16 GB)",
+                        ("--reasoning-parser", "qwen3", "--enable-auto-tool-choice", "--tool-call-parser",
+                         "qwen3_coder", "--language-model-only")),
+    "qwen36-35b-a3b-awq": ("QuantTrio/Qwen3.6-35B-A3B-AWQ", "Qwen3.6-35B-A3B AWQ (MoE, ≈22 GB, 2 Karten à 16 GB)",
+                           ("--reasoning-parser", "qwen3", "--enable-auto-tool-choice", "--tool-call-parser",
+                            "qwen3_coder", "--language-model-only")),
+    "qwen35-9b-int4": ("RedHatAI/Qwen3.5-9B-quantized.w4a16", "Qwen3.5-9B INT4 (≈7 GB, eine Karte)",
+                       ("--reasoning-parser", "qwen3", "--enable-auto-tool-choice", "--tool-call-parser",
+                        "qwen3_coder", "--language-model-only")),
+}
+VLLM_HF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$")
+VLLM_SERVED = "myrmid-vllm"  # vLLM answers only to its served name: the host proxy puts it into every request
+VLLM_GPU_UTIL = 0.90
+VLLM_DEFAULT_CTX = 32768
+VLLM_X = Ext("vllm", "vLLM", "", "", tuple(VLLM_MODELS), "qwen38-27b-int4", False, True, kind="vllm",
+             size="6–25 GB je nach Modell, dazu ≈10 GB für vLLM", dir_names=("vllm",))
+EXTS = {x.key: x for x in (STRATA_X, MAYA_X, POLY_X, NINFER_X, VLLM_X)}
+# Engines that run on the cards they are given, beside the others (no "one engine of its own at a time")
+SIDE_KINDS = ("ninfer", "vllm")
 _EXT_CUR = [STRATA_X]  # root's commands (myrmid strata ..., myrmid maya ...) work on one engine per process
 
 
@@ -5926,6 +5952,9 @@ def strata_pid(port: int = 0, x: Optional["Ext"] = None) -> Optional[int]:
         if _cx(x).kind == "ninfer":
             if not argv[0].endswith("ninfer-serve"):
                 continue
+        elif _cx(x).kind == "vllm":  # .venv/bin/python .venv/bin/vllm serve ... (its workers have other names)
+            if not (any(a.endswith("/.venv/bin/vllm") for a in argv[:2]) and "serve" in argv[1:3]):
+                continue
         elif not any(a.endswith("serve/server.py") for a in argv) or _cx(x).server_engine not in argv:
             continue
         # Strata and PolyStrata: the same server; the venv's full path (our unit gives it) says whose it is
@@ -5947,6 +5976,28 @@ def strata_health(port: int) -> Optional[dict]:
             return d if isinstance(d, dict) else {}
     except (OSError, ValueError):
         return None
+
+
+def vllm_health(port: int, key: str) -> Optional[dict]:
+    """vLLM's /health is an empty 200 once the model is loaded: then /v1/models says the model and its context,
+    in the shape Strata's /health has ({"status": "ok", "model", "max_context"})."""
+    import urllib.request
+
+    if strata_health(port) is None:
+        return None
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/models", headers={"Authorization": f"Bearer {key}"})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            m = (json.loads(r.read() or b"{}").get("data") or [{}])[0]
+    except (OSError, ValueError, AttributeError, IndexError):
+        return {}
+    return {"status": "ok", "model": str(m.get("root") or m.get("id") or ""),
+            "max_context": int(m.get("max_model_len") or 0)}
+
+
+def ext_health(port: int, x: Optional["Ext"], key: str) -> Optional[dict]:
+    """The engine's health in Strata's shape (None: its port doesn't answer)."""
+    return vllm_health(port, key) if x is not None and x.kind == "vllm" else strata_health(port)
 
 
 def strata_log_size(x: Optional["Ext"] = None) -> int:
@@ -6177,6 +6228,8 @@ def _strata_work(d: Path) -> Path:
 def _is_strata_dir(d: Path) -> bool:
     if _cx().kind == "ninfer":
         return (d / "scripts" / "run-v100.sh").is_file()
+    if _cx().kind == "vllm":
+        return (d / ".venv" / "bin" / "vllm").is_file()
     return (_strata_work(d) / "serve" / "server.py").is_file()
 
 
@@ -6205,6 +6258,9 @@ def _ext_catalog(conf: dict, d: Path, x: Optional["Ext"] = None) -> dict:
     x = _cx(x)
     if x.kind == "ninfer":
         return {"qwen": {"title": "Qwen (ninfer, Tesla V100)", "models": {m: "" for m in x.models}}}
+    if x.kind == "vllm":  # the dashboard also takes any Hugging Face ID (owner/name)
+        return {"hf": {"title": "Hugging Face (vLLM)",
+                       "models": {k: f"{v[0]}: {v[1]}" for k, v in VLLM_MODELS.items()}}}
     if x.kind == "maya":
         titles = {"glm": "GLM-5.3-Flash", "deepseek": "DeepSeek-V4.1-Flash", "minimax": "MiniMax-M3.1-Flash",
                   "hy4": "Tencent Hy4-Flash"}
@@ -6330,6 +6386,126 @@ def _ninfer_build(conf: dict, d: Path, x: "Ext") -> None:
     _strata_run_job(conf, d, ["bash", "scripts/v100_build.sh", "ninfer-serve"], "Bau von ninfer", benv, x=x, hours=4)
 
 
+VLLM_ARG_RE = re.compile(r"^[A-Za-z0-9_.,:=/+-]{1,200}$")  # VLLM_ARGS is split by the shell: no quotes, no globs
+
+
+def _vllm_resolve(mod: str) -> tuple[str, str, list]:
+    """A model for vLLM (a catalog key or any Hugging Face ID owner/name): its configuration's file name, the
+    Hugging Face ID and the engine arguments it starts with."""
+    mod = str(mod or "").strip()
+    if mod in VLLM_MODELS:
+        hf, _title, args = VLLM_MODELS[mod]
+        return f"vllm-{mod}.json", hf, list(args)
+    if not VLLM_HF_RE.match(mod):
+        raise UpdateError(f"vLLM: {mod!r} ist weder ein Modell aus der Liste noch eine Hugging-Face-ID (owner/name)")
+    slug = re.sub(r"[^a-z0-9_.-]+", "-", mod.split("/", 1)[1].lower()).strip("-.")[:60] or "model"
+    # Qwen3.x: its reasoning and tool-call parsers, so agents (Hermes, opencode) get tool calls as such
+    args = ["--reasoning-parser", "qwen3", "--enable-auto-tool-choice", "--tool-call-parser", "qwen3_coder"] \
+        if "qwen3" in mod.lower() else []
+    return f"vllm-{slug}.json", mod, args
+
+
+def _nvidia_count() -> int:
+    try:
+        out = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return 0
+    return sum(1 for ln in out.splitlines() if ln.startswith("GPU "))
+
+
+def _vllm_parallel(n: int) -> tuple[int, int]:
+    """Tensor parallel for 2, 4 or 8 cards (the attention heads split evenly); other counts as pipeline stages."""
+    return (n, 1) if n in (1, 2, 4, 8) else (1, n)
+
+
+def _vllm_env_text(d: Path, cfg: str, port: int, key: str, gpus: str, parallel: int) -> str:
+    """What `vllm serve` starts with: the model (Hugging Face ID), port and key, the cards (nvidia-smi numbers through
+    CUDA_VISIBLE_DEVICES in PCI order), tensor/pipeline parallel, context, parallel requests, the configuration's
+    own arguments. The served name is fixed (the host proxy writes it into every request)."""
+    c = _ninfer_cfg(d, cfg)
+    hf = str(c.get("model") or "")
+    if not VLLM_HF_RE.match(hf):
+        raise UpdateError(f"vLLM: {cfg} nennt kein Modell (Hugging-Face-ID)")
+    cards = gpus or ",".join(str(g) for g in (c.get("gpu") or []))
+    if not cards and _nvidia_count() == 1:  # one card: the dashboard has nothing to tick
+        cards = "0"
+    if not cards:  # without a choice vLLM would take card 0 (and only it), whatever it is
+        raise UpdateError("vLLM: bitte die GPUs anhaken, auf denen es laufen soll")
+    if not STRATA_GPU_RE.match(cards):
+        raise UpdateError(f"vLLM: ungültige GPU-Auswahl {cards!r}")
+    tp, pp = _vllm_parallel(len(cards.split(",")))
+    own = [str(a) for a in (c.get("args") or [])]
+    ctx, rest, i = 0, [], 0
+    while i < len(own):  # the context is MyrmidLM's setting; everything else passes on as it is
+        if own[i] == "--max-model-len" and i + 1 < len(own):
+            ctx = int(own[i + 1]) if own[i + 1].isdigit() else 0
+            i += 2
+            continue
+        rest.append(own[i])
+        i += 1
+    try:
+        util = float(c.get("gpu_util") or VLLM_GPU_UTIL)
+    except (TypeError, ValueError):
+        util = VLLM_GPU_UTIL
+    args = ["--served-model-name", VLLM_SERVED, "--gpu-memory-utilization", f"{min(max(util, 0.3), 0.98):.2f}"] \
+        + (["--tensor-parallel-size", str(tp)] if tp > 1 else []) \
+        + (["--pipeline-parallel-size", str(pp)] if pp > 1 else []) \
+        + (["--max-model-len", str(ctx)] if ctx else []) \
+        + (["--max-num-seqs", str(parse_parallel(parallel))] if parse_parallel(parallel) else []) + rest
+    bad = [a for a in args if not VLLM_ARG_RE.match(a)]
+    if bad:
+        raise UpdateError(f"vLLM: Argument {bad[0]!r} in {cfg} geht nicht (nur Buchstaben, Ziffern und _.,:=/+-)")
+    lines = [f"VLLM_MODEL={hf}", f"VLLM_PORT={port}", f"VLLM_API_KEY={key}", f"VLLM_ARGS={' '.join(args)}",
+             "CUDA_DEVICE_ORDER=PCI_BUS_ID", f"CUDA_VISIBLE_DEVICES={cards}",
+             # the model was fetched beforehand: no lookups at every start, no usage reports
+             "HF_HUB_OFFLINE=1", "VLLM_NO_USAGE_STATS=1", "DO_NOT_TRACK=1"]
+    return "\n".join(lines) + "\n"
+
+
+def _vllm_build(conf: dict, d: Path, x: "Ext") -> None:
+    """vLLM from PyPI into <dir>/.venv, as the engine's user: uv (fetched into ~/.local/bin if missing) makes the venv
+    with Python 3.12 and picks the PyTorch build that fits the driver (--torch-backend=auto). Also the update."""
+    if not shutil.which("curl") and shutil.which("apt-get"):
+        _strata_log("installiere curl (für uv)", x)
+        subprocess.run(["apt-get", "install", "-y", "--no-install-recommends", "curl", "ca-certificates"],
+                       capture_output=True, text=True, env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"})
+    script = ("set -e\n"
+              "command -v uv >/dev/null 2>&1 || [ -x \"$HOME/.local/bin/uv\" ] || "
+              "curl -LsSf https://astral.sh/uv/install.sh | sh\n"
+              "UV=$(command -v uv || echo \"$HOME/.local/bin/uv\")\n"
+              "[ -x .venv/bin/python ] || \"$UV\" venv --python 3.12 .venv\n"
+              "\"$UV\" pip install --python .venv/bin/python -U vllm --torch-backend=auto\n"
+              # newer vLLM fetches FlashInfer's kernels with this; older ones have no such command
+              ".venv/bin/vllm download-kernels >/dev/null 2>&1 || true\n"
+              ".venv/bin/vllm --version\n")
+    _strata_run_job(conf, d, ["sh", "-c", script], "Installation von vLLM", x=x, hours=2)
+
+
+def _vllm_download(conf: dict, d: Path, hf: str, x: "Ext") -> None:
+    """The model's files into the user's Hugging Face cache (resumable), before the first start."""
+    code = ("import sys\nfrom huggingface_hub import snapshot_download\n"
+            "p = snapshot_download(sys.argv[1], ignore_patterns=['*.gguf', 'original/*', '*.pth', '*.pt'])\n"
+            "print('Modell liegt in', p)")
+    env = {k: os.environ[k] for k in ("HF_TOKEN", "HF_ENDPOINT") if os.environ.get(k)}
+    _strata_run_job(conf, d, [str(d / ".venv" / "bin" / "python"), "-c", code, hf], f"Download {hf}", env, x=x,
+                    hours=10)
+
+
+def _vllm_add_model(conf: dict, d: Path, mod: str, ctx: int, gpus: str, x: "Ext") -> str:
+    """Fetches a model and notes it as vllm-<name>.json (context, cards); returns the configuration's name."""
+    cfg, hf, args = _vllm_resolve(mod)
+    _strata_log(f"lade {hf} (Hugging Face)", x)
+    _vllm_download(conf, d, hf, x)
+    data = _ninfer_cfg(d, cfg) if (d / cfg).is_file() else {}
+    data["model"] = hf
+    # the model's full context (Qwen3.x: 262,144) rarely fits beside the weights on 16 GB cards: vLLM would not start
+    data["args"] = [a for a in args] + ["--max-model-len", str(ctx or VLLM_DEFAULT_CTX)]
+    if gpus:
+        data["gpu"] = [int(g) for g in gpus.split(",")]
+    _ninfer_write_cfg(conf, d, cfg, data)
+    return cfg
+
+
 def _maya_run_config(conf: dict, d: Path, cfg: str, parallel: int) -> str:
     """Maya's server takes "parallel" from its configuration only: a copy beside it with that number (owned by the
     engine's user; the dot keeps it out of the list of configurations). Without a number: the configuration itself."""
@@ -6452,8 +6628,8 @@ def strata_apply_request(x: Optional["Ext"] = None) -> None:
             if gpus and not STRATA_GPU_RE.match(gpus):
                 raise UpdateError(f"ungültige GPU-Auswahl {gpus!r}")
             for other in EXTS.values():  # one engine of its own at a time: both want (nearly) all of the VRAM
-                if "ninfer" in (x.kind, other.kind):
-                    continue  # ninfer runs on the cards it is given (its V100s), beside the others
+                if x.kind in SIDE_KINDS or other.kind in SIDE_KINDS:
+                    continue  # ninfer and vLLM run on the cards they are given, beside the others
                 if other is not x and strata_conf(other) and strata_state(0, other) in ("active", "activating"):
                     log(f"{other.label}: stopping it ({x.label} starts)")
                     _systemctl("stop", other.unit)
@@ -6461,6 +6637,8 @@ def strata_apply_request(x: Optional["Ext"] = None) -> None:
             par = parse_parallel(req.get("parallel"))
             if x.kind == "ninfer":
                 want = _ninfer_env_text(conf, d, cfg, port, key, gpus, par)
+            elif x.kind == "vllm":
+                want = _vllm_env_text(d, cfg, port, key, gpus, par)
             else:
                 run_cfg = cfg if x.parallel_cli else _maya_run_config(conf, d, cfg, par)
                 want = _strata_env_text(run_cfg, port, key, gpus, par if x.parallel_cli else 0, x)
@@ -6490,6 +6668,8 @@ def strata_apply_request(x: Optional["Ext"] = None) -> None:
             if x.kind == "ninfer":
                 _strata_run_job(conf, d, ["git", "pull", "--ff-only"], "git pull", x=x)
                 _ninfer_build(conf, d, x)
+            elif x.kind == "vllm":  # no clone: the newest vLLM from PyPI into its venv
+                _vllm_build(conf, d, x)
             elif x.kind == "maya":  # Maya's way: git pull, then setup.sh (builds what changed; the model stays)
                 _strata_run_job(conf, d, ["git", "pull", "--ff-only"], "git pull", x=x)
                 env = strata_cuda12_env(x) if nvidia_old_gpus() else {}
@@ -6512,7 +6692,8 @@ def strata_apply_request(x: Optional["Ext"] = None) -> None:
                 raise UpdateError("ungültiger Kontext, KV-Cache oder GPU-Auswahl")
             if add:
                 fam, mod = str(req.get("family") or ""), str(req.get("model") or "")
-                if not re.match(r"^[A-Za-z0-9_.-]{1,48}$", mod) or (fam and not re.match(r"^[a-z0-9_.-]{1,40}$", fam)):
+                if not (re.match(r"^[A-Za-z0-9_.-]{1,48}$", mod) or (x.kind == "vllm" and VLLM_HF_RE.match(mod))) \
+                        or (fam and not re.match(r"^[a-z0-9_.-]{1,40}$", fam)):
                     raise UpdateError("ungültiges Modell oder ungültige Familie")
                 _strata_log(f"richte ein weiteres Modell ein: {fam + ' ' if fam else ''}{mod}", x)
             ctx_arg = ["--context", str(ctx)] if ctx else []
@@ -6530,6 +6711,25 @@ def strata_apply_request(x: Optional["Ext"] = None) -> None:
                 if gpus:
                     data["gpu"] = [int(g) for g in gpus.split(",")]
                 _ninfer_write_cfg(conf, d, cfg, data)
+                _strata_write_info(conf, x=x, catalog=add)
+                raise _Done()
+            if x.kind == "vllm":  # no setup of its own: fetch the model, or note context and cards
+                if add:
+                    cfg = _vllm_add_model(conf, d, mod, ctx, gpus, x)
+                else:
+                    data = _ninfer_cfg(d, cfg)
+                    args = [str(a) for a in (data.get("args") or [])]
+                    keep, i = [], 0
+                    while i < len(args):
+                        if args[i] == "--max-model-len":
+                            i += 2
+                            continue
+                        keep.append(args[i])
+                        i += 1
+                    data["args"] = keep + ["--max-model-len", str(ctx)]
+                    if gpus:
+                        data["gpu"] = [int(g) for g in gpus.split(",")]
+                    _ninfer_write_cfg(conf, d, cfg, data)
                 _strata_write_info(conf, x=x, catalog=add)
                 raise _Done()
             sel = [int(g) for g in gpus.split(",")] if gpus else []
@@ -6807,7 +7007,8 @@ def _strata_config_settings(d: Path, x: Optional["Ext"] = None) -> dict:
         except (OSError, ValueError, AttributeError, TypeError):
             pass
         for i, x in enumerate(args[:-1]):
-            if x in ("--ctx", "--context", "-c", "--ctx-size", "--max-context") and args[i + 1].isdigit():
+            if x in ("--ctx", "--context", "-c", "--ctx-size", "--max-context", "--max-model-len") \
+                    and args[i + 1].isdigit():
                 st["context"] = int(args[i + 1])
             elif x in ("--kv", "--kv-type", "--kv-cache") and args[i + 1] in STRATA_KVS:
                 st["kv"] = args[i + 1]
@@ -6891,6 +7092,9 @@ def strata_setup(args, x: Optional["Ext"] = None) -> None:
     if x.kind == "ninfer":
         if not list((d / "build-v100").glob("**/ninfer-serve")):
             die(f"ninfer ist in {d} noch nicht gebaut: sudo myrmid ninfer install --user {user}")
+    elif x.kind == "vllm":
+        if not (d / ".venv" / "bin" / "vllm").is_file():
+            die(f"vLLM ist in {d} noch nicht installiert: sudo myrmid vllm install --user {user}")
     elif not py.exists() and not (d / ".venv" / "bin" / "python").exists():
         die(f"{py} fehlt: {x.label} einmal mit ./setup.sh einrichten")
     old = UNIT_DIR / f"{x.key}.service"
@@ -6946,7 +7150,12 @@ def strata_install(args, x: Optional["Ext"] = None) -> None:
     def as_user(cmd: list[str], cwd: Path) -> int:
         return _run_as(user, cmd, cwd=cwd, env=uenv).returncode
 
-    if _is_strata_dir(d):
+    if x.kind == "vllm":  # nothing to clone: a folder of the user's for the venv and the configurations
+        if d.exists() and any(p for p in d.iterdir() if p.name != ".venv" and not x.cfg_re.match(p.name)):
+            die(f"{d} gibt es schon und ist kein vLLM-Ordner: anderen Ordner mit --dir angeben")
+        if as_user(["mkdir", "-p", str(d)], Path(pw.pw_dir)):
+            die(f"{d} lässt sich als {user} nicht anlegen")
+    elif _is_strata_dir(d):
         print(f"{x.label} ist schon in {d}: Klonen übersprungen")
     else:
         if d.exists() and any(d.iterdir()):
@@ -6977,6 +7186,18 @@ def strata_install(args, x: Optional["Ext"] = None) -> None:
                 _ninfer_write_cfg(conf0, d, f"ninfer-{model}.json", data)
         except UpdateError as e:
             die(f"ninfer: {e} (Protokoll: {x.update_log})")
+    elif not args.no_setup and x.kind == "vllm":
+        # no setup.sh: vLLM into a venv, fetch the model, note it as vllm-<name>.json
+        conf0 = {"dir": str(d), "user": user}
+        model = getattr(args, "model", None) or x.default_model
+        print(f"\nvLLM installieren (≈10 GB, 5 bis 20 Minuten) und {model} laden ...\n")
+        try:
+            _vllm_build(conf0, d, x)
+            cfg = _vllm_resolve(model)[0]
+            if not (d / cfg).is_file():
+                _vllm_add_model(conf0, d, model, getattr(args, "context", None) or 0, "", x)
+        except UpdateError as e:
+            die(f"vLLM: {e} (Protokoll: {x.update_log})")
     elif not args.no_setup:
         size = x.size
         print(f"\n{x.label}-Einrichtung (setup.sh, als {user}): Modell, Speicherort und Einstellungen wählen. "
@@ -7153,6 +7374,10 @@ class HostAgent:
                     if line.startswith("llamacpp:") and " " in line:
                         k, _, v = line.rpartition(" ")
                         out[k.replace("llamacpp:", "")] = _num(v)
+                    elif line.split("{")[0].split(" ")[0] in ("vllm:num_requests_running", "vllm:num_requests_waiting"):
+                        # vLLM's Prometheus gauges, one line per engine: summed
+                        k = "requests_processing" if "running" in line.split("{")[0] else "requests_deferred"
+                        out[k] = (out.get(k) or 0) + int(float(line.rpartition(" ")[2]))
         except (OSError, ValueError, TypeError, KeyError):
             pass
         return out
@@ -7444,7 +7669,7 @@ class HostAgent:
                     self._set("error", f"{x.label} startet nicht" + (f": {why.strip()[:300]}" if why else
                                                                      f"; siehe {x.log}"))
                     return
-                h = strata_health(self.api_port)
+                h = ext_health(self.api_port, x, self.key)
                 if h and h.get("status") == "ok" and h.get("loaded", True):
                     with self.lock:
                         self.ctx = int(h.get("max_context") or h.get("n_ctx") or 0) or None
@@ -7536,7 +7761,8 @@ class HostAgent:
                 kw = {"config": cfg, "context": ctx, "kv": kv, "gpus": gpus}
             if action == "add-model":
                 mod, fam = str(body.get("model") or "").strip(), str(body.get("family") or "").strip()
-                if not re.match(r"^[A-Za-z0-9_.-]{1,48}$", mod) or (fam and not re.match(r"^[a-z0-9_.-]{1,40}$", fam)):
+                if not (re.match(r"^[A-Za-z0-9_.-]{1,48}$", mod) or (x.kind == "vllm" and VLLM_HF_RE.match(mod))) \
+                        or (fam and not re.match(r"^[a-z0-9_.-]{1,40}$", fam)):
                     return {**self.status(), "error": f"{x.label}: Modell (und Familie) angeben"}
                 want = str(body.get("gpus") or "").replace(" ", "")
                 gpus = (self._strata_fixed() if self.slot is not None else
@@ -7951,7 +8177,7 @@ class HostAgent:
             return
         if self.busy() and state == "loading" and getattr(self, "strata_down", 0) == 0:
             return  # _run_strata is waiting for it
-        h = strata_health(self.api_port)
+        h = ext_health(self.api_port, x, self.key)
         up = bool(h and h.get("status") == "ok")
         if up:
             if state != "ready":
@@ -8878,6 +9104,11 @@ class HostNode:
                     a.resumed()
             offset = now_offset
 
+    def serves_vllm(self, port: Optional[int]) -> bool:
+        """Whether the model on this internal port runs on vLLM (it answers only to its served name)."""
+        return port is not None and any(a.api_port == port and (a.assignment or {}).get("engine") == "vllm"
+                                        for a in self.agents)
+
     def backend_port(self, path: str) -> tuple[Optional[int], str]:
         """The llama-server for a request on the API port, and the path for it."""
         if path == "/embed" or path.startswith("/embed/"):
@@ -9139,6 +9370,19 @@ def comfy_generate(e: dict, body: dict) -> tuple[int, dict]:
     return 200, {"created": int(time.time()), "data": data}
 
 
+def vllm_request_body(raw: bytes) -> bytes:
+    """A request for a model on vLLM: its "model" becomes vLLM's served name (clients and the router send the
+    cluster's names: myrmid, big, qwen32, ...; vLLM would answer 404 to any other name)."""
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        return raw
+    if not isinstance(body, dict) or "model" not in body or body.get("model") == VLLM_SERVED:
+        return raw
+    body["model"] = VLLM_SERVED
+    return json.dumps(body).encode()
+
+
 def _host_proxy_handler(node: HostNode):
     """The host's API port: passes each request to the llama-server it is for
     (streaming, like the router), so per-GPU models need no extra ports."""
@@ -9160,6 +9404,8 @@ def _host_proxy_handler(node: HostNode):
                 return _ws_tunnel(self, "127.0.0.1", port, path, {})
             n = int(self.headers.get("Content-Length") or 0)
             raw = self.rfile.read(n) if n else None
+            if raw and method == "POST" and not side and node.serves_vllm(port):
+                raw = vllm_request_body(raw)
             if port is None:
                 body = b'{"error":{"message":"no model on this path"}}'
                 self.send_response(404)
@@ -11566,7 +11812,7 @@ class HostManager:
                               **{k: st.get(k) for k in ("state", "error", "assignment", "model", "ctx",
                                                        "estimate_tps", "progress", "models", "stats", "layout",
                                                        "gpus", "layout_owner", "slot", "gpu", "switching", "tune_job", "tuned", "groups", "group", "nv_index",
-                                                       "note", "snapshots", "rollback", "engine", "strata", "strata_install", "maya", "maya_install", "polystrata", "polystrata_install", "ninfer", "ninfer_install", "spec_info",
+                                                       "note", "snapshots", "rollback", "engine", "strata", "strata_install", "maya", "maya_install", "polystrata", "polystrata_install", "ninfer", "ninfer_install", "vllm", "vllm_install", "spec_info",
                                                        "embed", "image", "power")},
                               "busy": (st.get("metrics") or {}).get("requests_processing"),
                               "waiting": (st.get("metrics") or {}).get("requests_deferred")})
@@ -12392,7 +12638,8 @@ def main() -> None:
                                       ("maya", "Project Maya", "github.com/mw00/project-maya", "glm-maya-s"),
                                       ("polystrata", "PolyStrata", "github.com/simplexai-labs/PolyStrata",
                                        "qwen36:UD-Q4_K_M"),
-                                      ("ninfer", "ninfer", "github.com/ashalliants/ninfer-3090", "qwen38-27b")):
+                                      ("ninfer", "ninfer", "github.com/ashalliants/ninfer-3090", "qwen38-27b"),
+                                      ("vllm", "vLLM", "pypi.org/project/vllm", "qwen38-27b-int4 or owner/name")):
         st = sub.add_parser(key, help=f"{label} as a host's engine: install or setup (once, sudo), status",
                             description=f"install: clone {label} ({url}) into the user's home, run its setup.sh as "
                                         "that user (choose the model there), then do what setup does. "

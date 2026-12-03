@@ -791,6 +791,18 @@ myrmid polystrata                            # Stand</pre>
           <li>Je PC läuft nur Strata, Maya oder PolyStrata.</li>
         </ul>
       </details>
+      <details class="help-card"><summary>vLLM</summary>
+        <pre>sudo myrmid vllm install --user NAME --model qwen38-27b-int4   # oder --model owner/name
+sudo myrmid vllm setup                       # vorhandenes ~/vllm einbinden
+myrmid vllm                                  # Stand
+tail -f /var/log/myrmid/vllm.log             # Protokoll</pre>
+        <ul>
+          <li>Für viele gleichzeitige Anfragen (Hermes, mehrere Nutzer): Continuous Batching, Prefix Caching, Tensor Parallel über 2, 4 oder 8 gleiche Karten.</li>
+          <li>Modelle von Hugging Face (AWQ, GPTQ, INT4); sie müssen ganz in den VRAM der angehakten Karten passen.</li>
+          <li>Läuft neben Strata und Maya auf eigenen Karten, am besten über GPU-Gruppen. Karten älter als RTX 20 eignen sich nicht.</li>
+          <li>Kontext und GPUs: „vLLM-Einstellungen“ in der Host-Karte; gleichzeitige Anfragen: Feld in der Karte (<code>--max-num-seqs</code>).</li>
+        </ul>
+      </details>
       <details class="help-card"><summary>Router: wer antwortet</summary>
         <ul>
           <li><b>Rollen:</b> groß (Standard), schnell (kurze, einfache Anfragen), nur per Name.</li>
@@ -1661,6 +1673,10 @@ const EXT_META = {
     modelText: (v) => ({ "qwen38-27b": "Qwen3.8-27B (18 GB, MTP)", "qwen38-27b-qad": "Qwen3.8-27B NVFP4 QAD (19 GB)", "qwen36-35b-a3b": "Qwen3.6-35B-A3B (Bilder)", "qwen38-flash-next": "Qwen3.8-Flash-Next IQ2_XS (≈64 GB RAM)", "qwen38-flash-next-iq3": "Qwen3.8-Flash-Next UD-IQ3_XXS" })[v] || v,
     confirm: "\n\nninfer wird dafür mit CUDA 12.9 für die Tesla V100 gebaut (20 bis 60 Minuten). Es läuft nur auf V100-Karten: bei den GPUs nur V100 anhaken.",
     install: "Klont ninfer in den Home-Ordner des Benutzers, installiert die Bauwerkzeuge, baut es mit CUDA 12.9 für die Tesla V100 (sm_70) und lädt das Modell. Danach gibt es hier die Engine-Auswahl; ninfer läuft neben Strata/Maya auf den V100, die Sie ihm geben (am besten über GPU-Gruppen). Bau-Protokoll: <code>/var/log/myrmid/ninfer-update.log</code>." },
+  vllm: { label: "vLLM", size: "6–25 GB je nach Modell, dazu ≈10 GB für vLLM", model: "qwen38-27b-int4", ctx: "32768", what: "Server-Engine für viele gleichzeitige Anfragen (Agenten, mehrere Nutzer), Tensor Parallel über mehrere gleiche Karten",
+    modelText: (v) => ({ "qwen38-27b-int4": "Qwen3.8-27B INT4 (≈18 GB, 2 Karten à 16 GB)", "qwen36-35b-a3b-awq": "Qwen3.6-35B-A3B AWQ (MoE, ≈22 GB, 2 Karten à 16 GB)", "qwen35-9b-int4": "Qwen3.5-9B INT4 (≈7 GB, eine Karte)" })[v] || v,
+    confirm: "\n\nvLLM kommt als Python-Paket in einen eigenen Ordner (≈10 GB). Das Modell muss ganz in den VRAM der angehakten Karten passen (kein Auslagern in den RAM). Karten älter als RTX 20 (z. B. Tesla V100) eignen sich nicht.",
+    install: "Legt <code>~/vllm</code> an, installiert vLLM dort mit uv in eine eigene Python-Umgebung (passend zum Treiber), lädt das Modell von Hugging Face und bindet es ein. Danach gibt es hier die Engine-Auswahl; vLLM läuft auf den angehakten Karten neben den anderen Engines (am besten über GPU-Gruppen). Weitere Modelle, auch beliebige Hugging-Face-IDs, über „Weiteres vLLM-Modell einrichten“. Protokoll: <code>/var/log/myrmid/vllm-update.log</code>." },
 };
 // the GPUs ticked in the card belong to the engine chosen there: only then are they this engine's choice
 function engine_gpus_ok(card, k) { return ((card.querySelector('select[name="engine"]') || {}).value || "") === k; }
@@ -1737,7 +1753,7 @@ function renderHosts(s) {
         <div class="note">${m.install}</div>
         <div class="kv si-form"><label>Benutzer<select data-si="${k}:user" name="si_${k}_user">${si.users.map((u) => `<option${u === ev("user", si.users[0]) ? " selected" : ""}>${esc(u)}</option>`).join("")}</select></label>
           <label>Modell<select data-si="${k}:model" name="si_${k}_model">${(si.models || [m.model]).map((v) => `<option value="${v}"${v === ev("model", m.model) ? " selected" : ""}>${esc(m.modelText(v))}${v === m.model ? " (empfohlen)" : ""}</option>`).join("")}</select></label>
-          <label>Kontext<input data-si="${k}:context" name="si_${k}_context" inputmode="numeric" value="${esc(ev("context", "131072"))}"></label>
+          <label>Kontext<input data-si="${k}:context" name="si_${k}_context" inputmode="numeric" value="${esc(ev("context", m.ctx || "131072"))}"></label>
           ${si.kv ? `<label>KV-Cache<select data-si="${k}:kv" name="si_${k}_kv">${["int8", "q4_0", "k8v4", "fp16"].map((v) => `<option${v === ev("kv", "int8") ? " selected" : ""}>${v}</option>`).join("")}</select></label>` : ""}
           <button class="btn small" type="button" data-strata-install="${k}">Installieren</button></div>`}
       </details>`;
@@ -1745,13 +1761,22 @@ function renderHosts(s) {
     const pickedSet = strataFixed ? new Set(String(xe.fixed_gpu || "").split(",")) : sSet;
     const oldPicked = xe ? (xe.old_gpus || []).filter((i) => pickedSet.has(String(i))) : [];
     const sameGpus = !sDefault || !sSet.size || [...sSet].sort().join(",") === String(sDefault).split(",").sort().join(",");
-    const gpuRoleNote = xe && !strataFixed && engine !== "maya" && engine !== "ninfer" && !sameGpus
+    const gpuRoleNote = xe && !strataFixed && engine !== "maya" && engine !== "ninfer" && engine !== "vllm" && !sameGpus
       ? `<div class="wide note">Andere GPUs als in der Konfiguration (GPU ${esc(sDefault)}): ${M.label} startet damit, nutzt dann aber nicht die Rollen (Main, Helper), die sein Setup festgelegt hat. Besser unter „${M.label}-Einstellungen“ auf <b>Übernehmen</b> klicken: richtet die Konfiguration mit diesen GPUs neu ein.</div>` : "";
     const ninferWarn = engine === "ninfer" ? (() => {
       const bad = nvGpus.filter((g) => (strataFixed ? new Set(String(xe.fixed_gpu || "").split(",")) : sSet).has(String(g.index)) && !/V100/i.test(g.name || ""));
       return bad.length ? `<div class="wide note warn-text">ninfer ist nur für die Tesla V100 gebaut (sm_70): GPU ${bad.map((g) => g.index).join(", ")} ist keine V100 und startet damit nicht.</div>` : "";
     })() : "";
-    const strataOldWarn = ninferWarn + ((engine === "strata" || engine === "polystrata") && oldPicked.length && sSet0.cuda !== 12
+    const vllmWarn = engine === "vllm" ? (() => {
+      const picked = strataFixed ? new Set(String(xe.fixed_gpu || "").split(",")) : sSet;
+      const old = (xe.old_gpus || []).filter((i) => picked.has(String(i)));
+      const names = new Set(nvGpus.filter((g) => picked.has(String(g.index))).map((g) => g.name));
+      return (old.length ? `<div class="wide note warn-text">GPU ${old.join(", ")} ist älter als RTX 20 (z. B. Tesla V100): aktuelle vLLM-Versionen laufen darauf nicht zuverlässig. Besser nur neuere Karten anhaken.</div>` : "")
+        + (!strataFixed && nvGpus.length > 1 && !picked.size ? `<div class="wide note warn-text">vLLM braucht angehakte GPUs (sonst startet es nicht).</div>` : "")
+        + (names.size > 1 ? `<div class="wide note warn-text">Verschiedene Kartentypen angehakt: Bei Tensor Parallel gibt die langsamste Karte das Tempo vor und die kleinste den Speicher.</div>` : "")
+        + (picked.size === 3 || picked.size > 4 && picked.size !== 8 ? `<div class="wide note">${picked.size} Karten: vLLM verteilt das Modell als Pipeline (mehr Speicher, nicht schneller). Tensor Parallel geht mit 2, 4 oder 8 Karten.</div>` : "");
+    })() : "";
+    const strataOldWarn = vllmWarn + ninferWarn + ((engine === "strata" || engine === "polystrata") && oldPicked.length && sSet0.cuda !== 12
       ? `<div class="wide note warn-text">GPU ${oldPicked.join(", ")} ist älter als RTX 20 (z. B. Tesla V100): Strata braucht dafür seine CUDA-12-Engine, die Konfiguration ${esc(sCfgName)} nutzt aber CUDA 13 und würde nicht laden („no kernel image“). Unter „${M.label}-Einstellungen“ auf <b>Übernehmen</b> klicken: richtet sie mit den angehakten GPUs und CUDA 12 neu ein.</div>` : "");
     const addModel = (k) => {
       const cat = x[k].catalog || {}, fams = Object.keys(cat);
@@ -1764,6 +1789,8 @@ function renderHosts(s) {
         <div class="note">Das Setup von ${lb} richtet das Modell neben den vorhandenen ein (mit dessen Standard-Kontext); danach steht es unter „${lb}-Konfiguration“ zur Wahl, und Kontext${x[k].kv ? " und KV-Cache" : ""} stellen Sie dort unter „${lb}-Einstellungen“ ein. Läuft ${lb} gerade, stoppt es dafür und startet danach wieder. Es laufen die angehakten GPUs (keine: wie ${lb} empfiehlt). Fortschritt: <code>/var/log/myrmid/${k}-update.log</code></div>
         <div class="kv si-form">${fams.length > 1 || k === "strata" ? `<label>Familie<select name="am_${k}_family">${fams.map((f) => `<option value="${esc(f)}"${f === fam ? " selected" : ""}>${esc(cat[f].title || f)}</option>`).join("")}</select></label>` : ""}
           <label>Modell<select name="am_${k}_model">${models.map(([m]) => `<option value="${esc(m)}"${m === mod ? " selected" : ""}>${esc(EXT_META[k].modelText(m))}</option>`).join("")}</select></label>
+          ${k === "vllm" ? `<label title="Beliebiges Modell von Hugging Face im Format owner/name, z. B. ein AWQ- oder GPTQ-Modell. Hat Vorrang vor der Liste.">oder Hugging-Face-ID<input name="am_${k}_hf" value="${esc(e[`am_${k}_hf`] || "")}" placeholder="owner/name"></label>
+          <label title="Größter Kontext in Tokens; leer: 32.768. Der volle Kontext moderner Modelle passt neben den Gewichten selten in 16-GB-Karten.">Kontext<input name="am_${k}_ctx" inputmode="numeric" value="${esc(e[`am_${k}_ctx`] ?? EXT_META[k].ctx)}"></label>` : ""}
           <button class="btn small" type="button" data-add-model="${k}">Einrichten</button></div>
         ${about ? `<div class="note">${esc(about)}</div>` : ""}
       </details>`;
@@ -1934,12 +1961,14 @@ $("hosts").addEventListener("click", (ev) => {
   if (ev.target.matches("[data-add-model]")) {
     const k = ev.target.dataset.addModel, lb = EXT_META[k].label, id = card.dataset.id;
     const v = (f) => (card.querySelector(`[name="am_${k}_${f}"]`) || {}).value || "";
-    const ctx = "";
-    if (!confirm(`${lb}: ${v("family") ? v("family") + " " : ""}${v("model")} einrichten?\n\nDas lädt das Modell herunter und kann dauern. Läuft ${lb} gerade, ist es währenddessen nicht erreichbar.`)) return;
+    const ctx = k === "vllm" ? v("ctx").replace(/[.\s]/g, "") : "";
+    const hf = k === "vllm" ? v("hf").trim() : "";
+    if (hf && !/^[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(hf)) { alert("Hugging-Face-ID im Format owner/name angeben."); return; }
+    if (!confirm(`${lb}: ${v("family") && !hf ? v("family") + " " : ""}${hf || v("model")} einrichten?\n\nDas lädt das Modell herunter und kann dauern. Läuft ${lb} gerade, ist es währenddessen nicht erreichbar.`)) return;
     const gpus = [...card.querySelectorAll('input[name="strata_gpu"]:checked')].map((c) => c.value).join(",");
     ev.target.disabled = true;
     if (hostEdits[id]) Object.keys(hostEdits[id]).filter((n) => n.startsWith(`am_${k}_`)).forEach((n) => delete hostEdits[id][n]);
-    hostAction({ host: id, strata: "add-model", engine: k, family: v("family"), model: v("model"), context: ctx, kv: v("kv") || "int8", gpus: engine_gpus_ok(card, k) ? gpus : "" });
+    hostAction({ host: id, strata: "add-model", engine: k, family: hf ? "" : v("family"), model: hf || v("model"), context: ctx, kv: v("kv") || "int8", gpus: engine_gpus_ok(card, k) ? gpus : "" });
     return;
   }
   if (ev.target.matches("[data-hstrata-reconf]")) {
