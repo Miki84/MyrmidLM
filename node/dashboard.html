@@ -1815,6 +1815,8 @@ function renderHosts(s) {
       ? `<button class="btn quiet small" type="button" data-role-ctl="${esc(x.addr)}" data-role="worker" title="Rolle jetzt: Host. Als Worker leiht der PC seine GPUs einem anderen Host.">Zum Worker machen</button>`
       : "";
     // what the folded part holds, in a few words: the model and what is set beside it
+    const pw = x.layout_owner && !x.asleep ? x.power : null;
+    const pwCards = pw ? (pw.cards || []).filter((c) => c.limit_w != null && c.max_w != null && c.min_w != null && c.max_w > c.min_w) : [];
     const moreSummary = `Modell und Einstellungen <span class="note">${[
       a.model ? `${EXT_META[a.engine] ? EXT_META[a.engine].label + ": " : ""}${esc(String(a.model).replace(/\.json$/, ""))}` : "kein Modell zugewiesen",
       x.effort ? "Denkstufe " + esc(x.effort) : "",
@@ -1823,8 +1825,6 @@ function renderHosts(s) {
       pwCards.some((c) => c.saved_w) ? "Power-Limit" : "",
       exts.length ? "Engines: llama.cpp, " + exts.map((k) => EXT_META[k].label).join(", ") : "", ...Object.keys(EXT_META).filter((k) => !x[k] && (x[k + "_install"] || {}).running).map((k) => EXT_META[k].label + " wird installiert"),
     ].filter(Boolean).join(" · ")}</span>`;
-    const pw = x.layout_owner && !x.asleep ? x.power : null;
-    const pwCards = pw ? (pw.cards || []).filter((c) => c.limit_w != null && c.max_w != null && c.min_w != null && c.max_w > c.min_w) : [];
     const pwW = (v) => v == null ? "–" : `${nf(v, 0)} W`;
     const powerRow = !pwCards.length ? "" : `<details class="wide power-set"${hostOpen[x.id + ":pw"] || Object.keys(e).some((k) => k.startsWith("pw_")) ? " open" : ""}><summary>Power-Limit der GPUs <span class="note">${pwCards.map((c) => `GPU ${c.index} ${pwW(c.limit_w)}${c.saved_w ? " (dauerhaft)" : ""}`).join(" · ")}</span></summary>
         <div class="note">Begrenzt die Leistungsaufnahme je Karte (nvidia-smi -pl). Weniger Watt kostet bei der Token-Erzeugung meist wenig Tempo, entlastet aber Netzteil und Kühlung. Ein gesetztes Limit bleibt über Neustarts erhalten (Dienst <code>myrmid-gpu-power</code>); „Standard“ nimmt es zurück.${pw.service ? "" : " Noch ist kein Limit dauerhaft gespeichert."}</div>
