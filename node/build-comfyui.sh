@@ -5,6 +5,9 @@
 #   build-comfyui.sh --dest DIR      (DIR/src, DIR/venv, DIR/backend)
 # COMFY_REF selects a branch or tag (default: master), PYTHON the interpreter.
 set -euo pipefail
+# a step that fails without output (test, cp ...) would leave the log ending
+# in the last good line: say which one it was
+trap 'echo "FEHLER: Zeile $LINENO, Befehl: $BASH_COMMAND (Code $?)"' ERR
 
 DEST=""
 while [ $# -gt 0 ]; do

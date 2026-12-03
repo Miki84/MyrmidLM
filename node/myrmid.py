@@ -8327,11 +8327,25 @@ class ImageService:
             self.job += 1
             proc, self.proc = self.proc, None
         if proc and proc.poll() is None:
-            proc.terminate()
+            group = False
+            try:
+                group = os.getpgid(proc.pid) == proc.pid  # a build (own group), not the server
+            except OSError:
+                pass
+            if group:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except OSError:
+                    pass
+            else:
+                proc.terminate()
             try:
                 proc.wait(timeout=15)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL) if group else proc.kill()
+                except OSError:
+                    pass
 
     def _install(self, job: int, engine: str) -> bool:
         """Builds sd-server or installs ComfyUI (once), with its script from the source tree."""
@@ -8353,8 +8367,11 @@ class ImageService:
                   if engine == "comfyui" else
                   "stable-diffusion.cpp wird gebaut (einmalig, mit CUDA 10 bis 30 Minuten)")
         with open(logf, "w") as lf:
+            # own process group: stop() must end cmake and the compilers too, else a
+            # new build runs next to the old one in the same folder
             p = subprocess.Popen(["nice", "-n", "15", "bash", str(script), "--dest", str(dest)],
-                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=envp)
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=envp,
+                                 start_new_session=True)
             with self.lock:
                 self.proc = p
             for line in p.stdout:

@@ -7,6 +7,9 @@
 # Backend: CUDA if nvcc and an NVIDIA GPU are there, else Vulkan if its headers
 # and glslc are there, else CPU. Without the web UI (no Node needed): the API is enough.
 set -euo pipefail
+# a step that fails without output (test, cp ...) would leave the log ending
+# in the last good line: say which one it was
+trap 'echo "FEHLER: Zeile $LINENO, Befehl: $BASH_COMMAND (Code $?)"' ERR
 
 DEST=""
 REPO="${SD_CPP_REPO:-https://github.com/leejet/stable-diffusion.cpp.git}"
@@ -67,7 +70,12 @@ echo "==> Konfiguriere"
 cmake -S "$SRC" -B "$BUILD" "${flags[@]}"
 echo "==> Baue sd-server (CUDA dauert 10 bis 30 Minuten)"
 cmake --build "$BUILD" -j "$(nproc)" --target sd-server
-test -x "$BUILD/bin/sd-server"
+if [[ ! -x "$BUILD/bin/sd-server" ]]; then
+    echo "FEHLER: $BUILD/bin/sd-server fehlt nach dem Bau. Vorhanden:"
+    find "$BUILD" -maxdepth 3 -name 'sd-server*' -printf '    %p\n' 2>/dev/null || true
+    df -h "$DEST" | tail -1
+    exit 1
+fi
 echo "$backend" > "$DEST/backend"
 git -C "$SRC" rev-parse --short HEAD > "$DEST/commit"
 echo "==> Fertig: $BUILD/bin/sd-server ($backend)"
