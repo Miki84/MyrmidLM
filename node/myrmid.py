@@ -5854,7 +5854,8 @@ NINFER_TITLES = {"qwen38-27b": "Qwen3.8-27B", "qwen38-27b-qad": "Qwen3.8-27B (NV
                  "qwen36-35b-a3b": "Qwen3.6-35B-A3B", "qwen38-flash-next": "Qwen3.8-Flash-Next (IQ2_XS)",
                  "qwen38-flash-next-iq3": "Qwen3.8-Flash-Next (UD-IQ3_XXS)"}
 NINFER_APT = ("cmake", "ninja-build", "pkg-config", "ccache", "libavformat-dev", "libavcodec-dev", "libavutil-dev",
-              "libswscale-dev", "libzstd-dev", "libcurl4-openssl-dev", "git", "curl")
+              "libswscale-dev", "libzstd-dev", "libcurl4-openssl-dev", "git", "curl",
+              "aria2")  # download-model.sh fetches with 16 ranges through aria2c when it is there (curl alone throttles)
 # vLLM (github.com/vllm-project/vllm): no clone, a venv (uv) with vllm from PyPI in ~/vllm; models come from Hugging
 # Face (safetensors, AWQ/GPTQ/INT4 for Ampere). MyrmidLM keeps one vllm-<name>.json per model (Hugging Face ID,
 # context, cards, engine arguments). Several cards: tensor parallel (2, 4, 8), else pipeline stages.
@@ -6938,6 +6939,90 @@ def _strata_kill_strays(x: Optional["Ext"] = None) -> None:
                 pass
 
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_PROG_PHASES = (  # what a log line says about the step (first match wins; later lines override earlier)
+    ("v100_build.sh", "Bau"), ("bauwerkzeuge", "Bauwerkzeuge"), ("cuda 12", "CUDA 12.9"), ("cuda-12", "CUDA 12.9"),
+    ("download-model.sh", "Download des Modells"), ("hf download", "Download des Modells"),
+    ("huggingface", "Download des Modells"), ("git clone", "Klonen"), ("hole ", "Klonen"), ("pip install", "Pakete"),
+    ("uv pip", "Pakete"), ("setup.sh", "Einrichtung"), ("cmake", "Bau"), ("ninja", "Bau"))
+_PROG_NINJA = re.compile(r"^\[(\d+)/(\d+)\]")
+_PROG_CMAKE = re.compile(r"^\[\s*(\d{1,3})%\]")
+_PROG_PCT = re.compile(r"(\d{1,3}(?:[.,]\d+)?)\s?%")
+# curl's meter without a terminal: "% Total  % Received ..." columns, the first is the percentage
+_PROG_CURL = re.compile(r"^(\d{1,3})\s+[\d.]+[kMGT]?\s+(\d{1,3})\s+[\d.]+[kMGT]?\s+\d+\s+\d+\s+[\d.]+[kMGT]?\s+\d")
+_PROG_ETA = re.compile(r"\bETA[: ]+([0-9hms:]+)", re.I)
+
+
+def _log_tail(path: Path, size: int = 24576, since: float = 0) -> list[str]:
+    """A log's last lines (progress bars split at \\r, colours removed); none if it is older than since."""
+    try:
+        if since and path.stat().st_mtime < since:
+            return []
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - size))
+            text = f.read().decode(errors="replace")
+    except OSError:
+        return []
+    return [ln.strip() for ln in _ANSI_RE.sub("", text).replace("\r", "\n").splitlines() if ln.strip()]
+
+
+def ext_progress(lines: list[str], started: float = 0) -> dict:
+    """What an engine's install, update or model download is doing, from its log: the step, a percentage
+    where the tools print one (ninja [n/m], cmake [ n%], curl, aria2c, pip ...), the last lines."""
+    phase, pct, eta = "", None, ""
+    for ln in lines:
+        low = ln.lower()
+        if ln.startswith(("[myrmid]", "===", "==>", "Hole ")) or "installiere" in low:
+            for key, name in _PROG_PHASES:
+                if key in low:
+                    phase, pct, eta = name, None, ""
+                    break
+        m = _PROG_NINJA.match(ln)
+        if m and int(m.group(2)):
+            pct, phase = 100 * int(m.group(1)) / int(m.group(2)), phase or "Bau"
+            continue
+        m = _PROG_CMAKE.match(ln)
+        if m:
+            pct, phase = float(m.group(1)), phase or "Bau"
+            continue
+        m = _PROG_CURL.match(ln)
+        if m and phase in ("Download des Modells", ""):
+            pct, phase, eta = float(m.group(1)), phase or "Download des Modells", ""
+            parts = ln.split()
+            if len(parts) >= 11 and re.match(r"^[\d:-]+$", parts[10]):
+                eta = parts[10]  # curl's "Time Left"
+            continue
+        m = _PROG_PCT.search(ln)
+        if m and phase in ("Download des Modells", "Pakete", "Klonen", "Einrichtung", ""):
+            try:
+                v = float(m.group(1).replace(",", "."))
+            except ValueError:
+                v = -1
+            if 0 <= v <= 100:
+                pct = v
+                e = _PROG_ETA.search(ln)
+                eta = e.group(1) if e else ""
+    return {"phase": phase, "pct": None if pct is None else round(pct, 1), "eta": eta,
+            "elapsed": int(time.time() - started) if started else 0,
+            "last": (lines[-1] if lines else "")[:240], "tail": [ln[:300] for ln in lines[-14:]]}
+
+
+def _unit_started(unit: str) -> tuple[str, float]:
+    """A unit's state and since when (wall clock) it runs."""
+    try:
+        out = subprocess.run(["systemctl", "show", "-p", "ActiveState", "-p", "ExecMainStartTimestampMonotonic",
+                              unit], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return "", 0.0
+    kv = dict(ln.split("=", 1) for ln in out.splitlines() if "=" in ln)
+    try:
+        mono = int(kv.get("ExecMainStartTimestampMonotonic") or 0) / 1e6
+    except ValueError:
+        mono = 0
+    return kv.get("ActiveState", ""), (time.time() - (time.monotonic() - mono)) if mono else 0.0
+
+
 def _strata_run_job(conf: dict, d: Path, cmd: list[str], what: str, env: Optional[dict] = None, x: Optional["Ext"] = None,
                     hours: float = 3) -> None:
     """Runs one of the engine's scripts as its user (root only): the engine stops meanwhile and starts again if it ran."""
@@ -7436,6 +7521,11 @@ class HostAgent:
         # Strata and Maya serve llama.cpp's /metrics too (running and waiting requests)
         st["metrics"] = self._metrics()
         st["stats"] = self.stats.sample()
+        job = getattr(self, "ext_job", None)
+        if job and job[1] in ("update", "add-model", "reconfigure"):
+            jx, action, at = job
+            st["ext_progress"] = {"engine": jx.key, "label": jx.label, "action": action,
+                                  **ext_progress(_log_tail(jx.update_log, since=at - 5), at)}
         for x in EXTS.values():
             if not strata_conf(x) and self.slot in (None, 0) and has_nvidia():
                 st[f"{x.key}_install"] = self._strata_install_info(x)
@@ -7692,24 +7782,25 @@ class HostAgent:
         users = sorted(p.pw_name for p in pwd.getpwall()
                        if 1000 <= p.pw_uid < 60000 and p.pw_dir.startswith("/home/")
                        and not p.pw_shell.endswith(("nologin", "false")))
+        st, started = _unit_started(x.install_unit)
+        running = st in ("active", "activating")
+        tail = _log_tail(x.install_log)
+        # the install runs the engine's own scripts (build, download) into its update log: while it runs (and right
+        # after it failed) that log says more than the install log, so both count, in the order they were written
         try:
-            st = subprocess.run(["systemctl", "is-active", x.install_unit], capture_output=True, text=True,
-                                timeout=10).stdout.strip()
-        except (OSError, subprocess.TimeoutExpired):
-            st = ""
-        tail = []
-        try:
-            with open(x.install_log, "rb") as f:
-                f.seek(0, os.SEEK_END)
-                f.seek(max(0, f.tell() - 16384))
-                tail = [ln for ln in f.read().decode(errors="replace").replace("\r", "\n").splitlines() if ln.strip()]
+            newer = x.update_log.stat().st_mtime >= x.install_log.stat().st_mtime
         except OSError:
-            pass
-        last = tail[-1].strip() if tail else ""
-        return {"users": users, "running": st in ("active", "activating"), "possible": UPDATE_HELPER.exists(),
-                "models": list(x.models), "kv": x.has_kv, "last": last[:240],
-                "failed": bool(tail) and st not in ("active", "activating") and any(
-                    k in " ".join(tail[-6:]).lower() for k in ("error", "fehler", "endete mit code", "[x]"))}
+            newer = False
+        more = _log_tail(x.update_log, since=started or (time.time() - 6 * 3600)) if running or newer else []
+        lines = tail + more if newer else more + tail
+        last = (lines[-1] if lines else "")
+        failed = bool(tail) and not running and any(
+            k in " ".join(tail[-6:]).lower() for k in ("error", "fehler", "endete mit code", "[x]"))
+        info = {"users": users, "running": running, "possible": UPDATE_HELPER.exists(),
+                "models": list(x.models), "kv": x.has_kv, "last": last[:240], "failed": failed}
+        if running or failed:
+            info["progress"] = ext_progress(lines, started if running else 0)
+        return info
 
     def strata_install(self, body: dict, x: Optional[Ext] = None) -> dict:
         """The card: install the engine for a user (the root helper runs myrmid <engine> install)."""
@@ -7723,7 +7814,7 @@ class HostAgent:
         with self.lock:
             size = x.size
             self.event = (f"{x.label} wird für {b['user']} installiert ({b['model']}). Das dauert, mit Download des "
-                          f"Modells ({size}) eine Stunde und mehr; Fortschritt: {x.install_log}")
+                          f"Modells ({size}) eine Stunde und mehr; der Fortschritt steht oben in dieser Karte.")
         return self.status()
 
     def _strata_fixed(self) -> Optional[str]:
@@ -11813,7 +11904,7 @@ class HostManager:
                                                        "estimate_tps", "progress", "models", "stats", "layout",
                                                        "gpus", "layout_owner", "slot", "gpu", "switching", "tune_job", "tuned", "groups", "group", "nv_index",
                                                        "note", "snapshots", "rollback", "engine", "strata", "strata_install", "maya", "maya_install", "polystrata", "polystrata_install", "ninfer", "ninfer_install", "vllm", "vllm_install", "spec_info",
-                                                       "embed", "image", "power")},
+                                                       "embed", "image", "power", "ext_progress")},
                               "busy": (st.get("metrics") or {}).get("requests_processing"),
                               "waiting": (st.get("metrics") or {}).get("requests_deferred")})
                 if h.get("error"):

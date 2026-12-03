@@ -436,6 +436,12 @@
 .strata-set { border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; }
 .strata-set summary { cursor: pointer; font-size: .9rem; }
 .strata-set .kv { align-items: flex-end; gap: 10px; flex-wrap: wrap; }
+.ext-prog .progress { margin: 6px 0 4px; }
+.progress.indet i { width: 30%; animation: indet 1.6s ease-in-out infinite; }
+@keyframes indet { 0% { margin-left: -30%; } 100% { margin-left: 100%; } }
+.ext-last { overflow-wrap: anywhere; font-family: ui-monospace, monospace; font-size: .8rem; }
+.ext-log summary { cursor: pointer; font-size: .85rem; }
+.ext-log pre { max-height: 260px; overflow: auto; font-size: .75rem; background: color-mix(in srgb, var(--line) 35%, transparent); padding: 6px 8px; border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere; margin: 4px 0; }
 .power-set { border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; margin-top: 6px; }
 .power-set summary { cursor: pointer; font-size: .9rem; }
 .power-set .power-card { justify-content: space-between; gap: 10px; flex-wrap: wrap; align-items: center; }
@@ -1451,6 +1457,20 @@ function renderCharts(s) {
   $("c-gpu-now").textContent = nowVals.length ? `max. ${nf(Math.max(...nowVals), 0)} %` : "";
 }
 
+function extLog(p, key) {
+  if (!(p.tail || []).length) return "";
+  return `<details class="ext-log" data-open-key="${esc(key)}"${hostOpen[key] ? " open" : ""}><summary>Log anzeigen</summary><pre>${esc(p.tail.join("\n"))}</pre></details>`;
+}
+function extProgress(p, title, hint, key) {
+  const pct = p.pct == null ? null : Math.max(0, Math.min(100, p.pct));
+  const mins = p.elapsed ? Math.round(p.elapsed / 60) : 0;
+  const meta = [p.phase ? `Schritt: ${esc(p.phase)}` : "", pct != null ? `${nf(pct, pct < 10 ? 1 : 0)} %` : "",
+    p.eta ? `noch etwa ${esc(p.eta)}` : "", mins ? `läuft seit ${mins >= 60 ? Math.floor(mins / 60) + " Std. " + (mins % 60) + " Min." : mins + " Min."}` : ""].filter(Boolean).join(" · ");
+  return `<div class="strata-inst run ext-prog"><b>${esc(title)} …</b>${meta ? ` <span class="note">${meta}</span>` : ""}
+    ${pct != null ? `<div class="progress"><i style="width:${pct}%"></i></div>` : `<div class="progress indet"><i></i></div>`}
+    <div class="note ext-last">${esc(p.last || "startet …")}</div>${extLog(p, key)}
+    ${hint ? `<div class="note">${esc(hint)}</div>` : ""}</div>`;
+}
 function meter(label, pct, valueText, warnAt = 85, fullAt = 96) {
   const p = Math.max(0, Math.min(100, pct || 0));
   const cls = pct == null ? "" : p >= fullAt ? "full" : p >= warnAt ? "hot" : "";
@@ -1742,13 +1762,18 @@ function renderHosts(s) {
         <div class="kv"><label>Kontext<input name="strata_ctx" inputmode="numeric" value="${esc(String(sCtx))}" placeholder="z. B. 131072"></label>
         ${xe.kv ? `<label>KV-Cache<select name="strata_kv">${[["int8", "int8 (Standard)"], ["q4_0", "q4_0 (½ Speicher)"], ["k8v4", "k8v4 (K 8 Bit, V 4 Bit)"], ["fp16", "fp16 (voll, doppelter Speicher)"]].map(([v, t]) => `<option value="${v}"${v === sKv ? " selected" : ""}>${t}</option>`).join("")}</select></label>` : ""}
         <button class="btn small" type="button" data-hstrata-reconf="${esc(sCfgName)}" data-engine="${engine}">Übernehmen</button></div></details>` : "";
+    const installing = Object.keys(EXT_META).filter((k) => !x[k] && (x[k + "_install"] || {}).running);
+    const extProg = installing.map((k) => extProgress(x[k + "_install"].progress || { last: x[k + "_install"].last },
+        `${EXT_META[k].label} wird installiert`, `Mit Download des Modells (${EXT_META[k].size}) kann das eine Weile dauern. Protokolle: /var/log/myrmid/${k}-install.log und ${k}-update.log`, x.id + ":ilog:" + k)).join("")
+      + (x.ext_progress ? extProgress(x.ext_progress, `${x.ext_progress.label}: ${{ update: "Update", "add-model": "neues Modell", reconfigure: "neu einrichten" }[x.ext_progress.action] || x.ext_progress.action}`,
+        `Protokoll: /var/log/myrmid/${x.ext_progress.engine}-update.log`, x.id + ":jlog") : "");
     const strataInstallRow = Object.keys(EXT_META).map((k) => {
       const si = !x[k] && x[k + "_install"], m = EXT_META[k];
       if (!si) return "";
       const ev = (f, d) => e[`si_${k}_${f}`] ?? d;
-      if (si.running) return `<div class="strata-inst run"><b>${m.label} wird installiert …</b> <span class="note">${esc(si.last || "startet")}</span><div class="note">Mit Download des Modells (${m.size}) kann das eine Weile dauern. Protokoll: <code>/var/log/myrmid/${k}-install.log</code></div></div>`;
+      if (si.running) return "";  // shown at the top of the card (extProg)
       return `<details class="strata-inst" data-ext="${k}"${si.failed || hostOpen[x.id + ":si:" + k] ? " open" : ""}><summary>${m.label} installieren <span class="note">(${m.what}, auf diesem PC noch nicht eingerichtet)</span></summary>
-        ${si.failed ? `<div class="note bad-text">Letzter Versuch fehlgeschlagen: ${esc(si.last)}. Protokoll: <code>/var/log/myrmid/${k}-install.log</code></div>` : ""}
+        ${si.failed ? `<div class="note bad-text">Letzter Versuch fehlgeschlagen: ${esc(si.last)}. Protokolle: <code>/var/log/myrmid/${k}-install.log</code> und <code>${k}-update.log</code></div>${si.progress ? extLog(si.progress, x.id + ":silog:" + k) : ""}` : ""}
         ${!si.possible ? `<div class="note">Dieser PC kann das noch nicht aus dem Dashboard: einmal <code>install.sh</code> ausführen, oder auf dem PC <code>sudo myrmid ${k} install --user NAME</code>.</div>` : !(si.users || []).length ? `<div class="note">Kein passender Benutzer gefunden (${m.label} läuft nicht als root): auf dem PC <code>sudo myrmid ${k} install --user NAME</code>.</div>` : `
         <div class="note">${m.install}</div>
         <div class="kv si-form"><label>Benutzer<select data-si="${k}:user" name="si_${k}_user">${si.users.map((u) => `<option${u === ev("user", si.users[0]) ? " selected" : ""}>${esc(u)}</option>`).join("")}</select></label>
@@ -1874,7 +1899,7 @@ function renderHosts(s) {
     return `<article class="host" data-id="${esc(x.id)}">
       <div class="host-top"><div><h3>${esc(x.name)}</h3><div class="sub">${esc(x.addr)}${x.gpu ? " · " + esc(x.gpu) : gpus ? " · " + gpus : ""}</div></div>
         <div class="pills">${x.online === undefined ? "" : `<div class="pill net ${x.online ? "on" : x.slow ? "slow" : "off"}" title="${x.online ? "Antwortet dem Master" : x.slow ? "Hat zuletzt nicht geantwortet (lädt oder ist ausgelastet?)" : x.asleep ? "Schläft oder ist aus: wird bei Bedarf per Wake-on-LAN geweckt" : "Antwortet nicht"}${x.seen_ago != null ? ` · zuletzt gesehen vor ${x.seen_ago < 120 ? x.seen_ago + " s" : Math.round(x.seen_ago / 60) + " min"}` : ""}">${x.online ? "online" : x.slow ? "antwortet langsam" : "offline"}</div>`}<div class="pill" title="Was das Modell gerade tut"><span class="dot ${cls}"></span><span>${txt}</span></div></div></div>
-      ${now}${prog}${x.error ? `<div class="note bad">${esc(x.error)}</div>` : ""}${x.note ? `<div class="note">${esc(x.note)}</div>` : ""}${hostStats(x)}${layoutRow}
+      ${now}${prog}${x.error ? `<div class="note bad">${esc(x.error)}</div>` : ""}${x.note ? `<div class="note">${esc(x.note)}</div>` : ""}${extProg}${hostStats(x)}${layoutRow}
       ${maintRow.replace(/<\/div>$/, "")}${roleBtn}</div>${x.asleep ? sleepRow : ""}
       <details class="host-more"${hostOpen[x.id + ":more"] ?? Object.keys(hostEdits[x.id] || {}).length > 0 ? " open" : ""}><summary>${moreSummary}</summary>
       ${embedRow}${imageRow}${x.asleep ? "" : sleepRow}${powerRow}
@@ -1942,6 +1967,7 @@ $("hosts").addEventListener("toggle", (ev) => {
   const id = (ev.target.closest(".host") || {}).dataset?.id;
   if (ev.target.matches("details.snaps")) hostOpen[id] = ev.target.open;
   if (ev.target.matches("details.host-more")) hostOpen[id + ":more"] = ev.target.open;
+  if (ev.target.matches("details.ext-log")) hostOpen[ev.target.dataset.openKey] = ev.target.open;
   if (ev.target.matches("details.strata-inst[data-ext]")) hostOpen[id + ":si:" + ev.target.dataset.ext] = ev.target.open;
   if (ev.target.matches("details.strata-inst[data-am]")) hostOpen[id + ":am:" + ev.target.dataset.am] = ev.target.open;
   if (ev.target.matches("details.strata-set")) hostOpen[id + ":ss"] = ev.target.open;
