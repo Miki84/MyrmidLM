@@ -8580,7 +8580,10 @@ class ImageService:
         if (engine or self.conf["engine"]) == "comfyui":
             return (COMFY_DIR / "venv" / "bin" / "python").exists() and (COMFY_DIR / "src" / "main.py").exists() \
                 and (COMFY_DIR / "backend").exists()
-        return (SDCPP_DIR / "build" / "bin" / "sd-server").exists()
+        # the binary must run and the build must have finished ("backend" is its last step): a build cut off while
+        # linking (update, restart) leaves sd-server without the x bit, and starting it fails with EACCES
+        binary = SDCPP_DIR / "build" / "bin" / "sd-server"
+        return binary.exists() and os.access(binary, os.X_OK) and (SDCPP_DIR / "backend").exists()
 
     def built_backend(self, engine: str = "") -> str:
         try:

@@ -25,6 +25,14 @@ done
 SRC="$DEST/src"
 BUILD="$DEST/build"
 mkdir -p "$DEST"
+# "backend" is written last: until then MyrmidLM counts the engine as not built (a build cut off
+# while linking leaves a binary that exists but does not run)
+rm -f "$DEST/backend"
+# such a binary looks up to date to cmake and would not be linked again
+if [[ -e "$BUILD/bin/sd-server" && ! -x "$BUILD/bin/sd-server" ]]; then
+    echo "==> sd-server von einem abgebrochenen Bau entfernt"
+    rm -f "$BUILD/bin/sd-server"
+fi
 have() { command -v "$1" >/dev/null 2>&1; }
 
 if ! have nvcc && [[ -x /usr/local/cuda/bin/nvcc ]]; then export PATH="/usr/local/cuda/bin:$PATH"; fi

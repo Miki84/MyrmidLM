@@ -20,6 +20,9 @@ done
 REF="${COMFY_REF:-master}"
 PY="${PYTHON:-python3}"
 mkdir -p "$DEST"
+# "backend" is written last: until then MyrmidLM counts the engine as not built (a build cut off
+# while linking leaves a binary that exists but does not run)
+rm -f "$DEST/backend"
 
 command -v git >/dev/null || { echo "git fehlt: sudo apt install git" >&2; exit 3; }
 command -v "$PY" >/dev/null || { echo "$PY fehlt: sudo apt install python3 python3-venv" >&2; exit 3; }
