@@ -78,6 +78,16 @@ echo "==> Konfiguriere"
 cmake -S "$SRC" -B "$BUILD" "${flags[@]}"
 echo "==> Baue sd-server (CUDA dauert 10 bis 30 Minuten)"
 cmake --build "$BUILD" -j "$(nproc)" --target sd-server
+if [[ -e "$BUILD/bin/sd-server" && ! -x "$BUILD/bin/sd-server" ]]; then
+    chmod +x "$BUILD/bin/sd-server" 2>/dev/null || true
+    if [[ ! -x "$BUILD/bin/sd-server" ]]; then
+        echo "FEHLER: $BUILD/bin/sd-server ist da, darf aber nicht ausgeführt werden:"
+        echo "    $(stat -c '%A %U' "$BUILD/bin/sd-server" 2>/dev/null)  Mount: $(findmnt -no OPTIONS -T "$BUILD/bin" 2>/dev/null)"
+        echo "    Steht dort noexec: MyrmidLM aktualisieren (ab 2.22.7 darf der Dienst dort Programme starten)"
+        echo "    oder sudo systemctl restart myrmid-host."
+        exit 1
+    fi
+fi
 if [[ ! -x "$BUILD/bin/sd-server" ]]; then
     echo "FEHLER: $BUILD/bin/sd-server fehlt nach dem Bau. Vorhanden:"
     find "$BUILD" -maxdepth 3 -name 'sd-server*' -printf '    %p\n' 2>/dev/null || true

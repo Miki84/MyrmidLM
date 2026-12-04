@@ -4908,6 +4908,9 @@ def _switch_link(version: str) -> None:
     os.replace(tmp, link)  # atomic: a service starting now gets the old or the new release, never none
 
 
+HOST_EXEC_PATHS = "ExecPaths=-/var/cache/myrmid -/var/cache/private/myrmid -/var/lib/myrmid -/var/lib/private/myrmid"
+
+
 def _install_units(release: Path) -> None:
     """The release's own helper units (update, role switch, sleep) and the
     role-switch script; the services themselves stay as the installer wrote them."""
@@ -4946,6 +4949,21 @@ def _install_units(release: Path) -> None:
                 changed = True
         except OSError as e:
             log(f"Update: memlock drop-in for {u} failed: {e}")
+    # The host builds and starts its image engine (sd-server, ComfyUI's venv) in its cache directory. Newer
+    # systemd mounts a DynamicUser service's directories noexec, so starting them fails with "Permission denied"
+    # although the build went through. ExecPaths= mounts them executable again.
+    host = UNIT_DIR / "myrmid-host.service"
+    if host.exists():
+        try:
+            d = UNIT_DIR / "myrmid-host.service.d"
+            conf = d / "exec.conf"
+            want = "[Service]\n" + HOST_EXEC_PATHS + "\n"
+            if "ExecPaths=" not in host.read_text() and (not conf.exists() or conf.read_text() != want):
+                d.mkdir(exist_ok=True)
+                conf.write_text(want)
+                changed = True
+        except OSError as e:
+            log(f"Update: exec drop-in for myrmid-host failed: {e}")
     role = src / "myrmid-role.sh"
     dst = Path("/usr/local/sbin/myrmid-role")
     if role.is_file() and dst.exists() and dst.read_bytes() != role.read_bytes():

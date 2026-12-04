@@ -14,6 +14,8 @@ RuntimeDirectory=myrmid
 RuntimeDirectoryMode=0755
 RuntimeDirectoryPreserve=yes
 CacheDirectory=myrmid
+# the image engine is built and run from here; newer systemd mounts these noexec
+ExecPaths=-/var/cache/myrmid -/var/cache/private/myrmid -/var/lib/myrmid -/var/lib/private/myrmid
 Environment=XDG_CACHE_HOME=/var/cache/myrmid
 StateDirectory=myrmid
 Environment=XDG_CONFIG_HOME=/var/lib/myrmid
