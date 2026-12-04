@@ -9195,6 +9195,15 @@ class HostNode:
                     a.resumed()
             offset = now_offset
 
+    def engine_on(self, port: Optional[int]) -> str:
+        """The engine of the model on this internal port (llama, strata, ninfer, vllm, ...); "" if none."""
+        if port is None:
+            return ""
+        for a in self.agents:
+            if a.api_port == port:
+                return str((a.assignment or {}).get("engine") or "llama")
+        return ""
+
     def serves_vllm(self, port: Optional[int]) -> bool:
         """Whether the model on this internal port runs on vLLM (it answers only to its served name)."""
         return port is not None and any(a.api_port == port and (a.assignment or {}).get("engine") == "vllm"
@@ -9461,17 +9470,47 @@ def comfy_generate(e: dict, body: dict) -> tuple[int, dict]:
     return 200, {"created": int(time.time()), "data": data}
 
 
-def vllm_request_body(raw: bytes) -> bytes:
-    """A request for a model on vLLM: its "model" becomes vLLM's served name (clients and the router send the
-    cluster's names: myrmid, big, qwen32, ...; vLLM would answer 404 to any other name)."""
+def served_request_body(raw: bytes, served: str) -> bytes:
+    """A request for an engine that answers only to its own model name (vLLM, ninfer): its "model" becomes that
+    name (clients and the router send the cluster's names: myrmid, big, qwen32, ...; such an engine would answer
+    404 "model ... not found" to any other)."""
     try:
         body = json.loads(raw)
     except ValueError:
         return raw
-    if not isinstance(body, dict) or "model" not in body or body.get("model") == VLLM_SERVED:
+    if not served or not isinstance(body, dict) or "model" not in body or body.get("model") == served:
         return raw
-    body["model"] = VLLM_SERVED
+    body["model"] = served
     return json.dumps(body).encode()
+
+
+def vllm_request_body(raw: bytes) -> bytes:
+    return served_request_body(raw, VLLM_SERVED)
+
+
+_SERVED_IDS: dict = {}  # port -> (time, model id the engine reports)
+
+
+def served_model_id(port: int, auth: str) -> str:
+    """The model id an engine on this port reports on /v1/models (ninfer: the artifact's name), cached a minute."""
+    hit = _SERVED_IDS.get(port)
+    if hit and time.time() - hit[0] < 60:
+        return hit[1]
+    import http.client
+    mid = ""
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn.request("GET", "/v1/models", headers={"Authorization": auth} if auth else {})
+        r = conn.getresponse()
+        if r.status == 200:
+            data = (json.loads(r.read() or b"{}").get("data") or [])
+            mid = str((data[0] or {}).get("id") or "") if data else ""
+        conn.close()
+    except (OSError, ValueError, AttributeError):
+        mid = ""
+    if mid:
+        _SERVED_IDS[port] = (time.time(), mid)
+    return mid
 
 
 def _host_proxy_handler(node: HostNode):
@@ -9495,8 +9534,12 @@ def _host_proxy_handler(node: HostNode):
                 return _ws_tunnel(self, "127.0.0.1", port, path, {})
             n = int(self.headers.get("Content-Length") or 0)
             raw = self.rfile.read(n) if n else None
-            if raw and method == "POST" and not side and node.serves_vllm(port):
-                raw = vllm_request_body(raw)
+            if raw and method == "POST" and not side:
+                engine = node.engine_on(port)
+                if engine == "vllm":
+                    raw = vllm_request_body(raw)
+                elif engine == "ninfer":
+                    raw = served_request_body(raw, served_model_id(port, self.headers.get("Authorization", "")))
             if port is None:
                 body = b'{"error":{"message":"no model on this path"}}'
                 self.send_response(404)
