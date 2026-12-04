@@ -8491,6 +8491,10 @@ def comfy_nodes() -> list:
             {"type": "seed", "key": "seed", "node_ids": ["5"]}]
 
 
+IMAGE_START_LIMIT_S = 20 * 60      # loading onto a GPU (with download done)
+IMAGE_START_LIMIT_CPU_S = 60 * 60  # loading for the CPU
+
+
 class ImageService:
     """The host's image model next to the big model, on the CPU or on a GPU
     kept for it (RESERVED_GPUS), like the embedding model. Two engines:
@@ -8595,6 +8599,9 @@ class ImageService:
         with self.lock:
             return {"engine": self.conf["engine"], "model": self.conf["model"], "device": self.conf["device"],
                     "state": self.state, "error": self.error, "progress": self.progress,
+                    # while it loads: what the engine prints last (its own progress bars) and since when
+                    **({"last": self._last_line(), "since": int(time.time() - self.started_at)}
+                       if self.state == "starting" and getattr(self, "started_at", 0) else {}),
                     "nv_index": side_nv_index(self.conf["device"], self.all_gpus),
                     "busy": self.inflight, "done": self.done, "last_at": self.last_at or None,
                     "backend": self.built_backend() or None,
@@ -8778,6 +8785,13 @@ class ImageService:
                 self._sd_flags = set()
         return self._sd_flags
 
+    def _last_line(self) -> str:
+        for ln in reversed(self.tail or []):
+            part = next((x for x in reversed(_ANSI_RE.sub("", ln).split("\r")) if x.strip()), "")
+            if part.strip():
+                return part.strip()[:240]
+        return ""
+
     @staticmethod
     def cause(tail: list) -> str:
         """The line that says why the engine stopped (CUDA prints the reason on the line after 'CUDA error')."""
@@ -8888,18 +8902,32 @@ class ImageService:
                 if lf:
                     lf.close()
             threading.Thread(target=read, daemon=True).start()
-            for _ in range(600):
-                if proc.poll() is not None or job != self.job:
-                    break
+            # it answers only once the whole model is loaded; on the CPU that takes a while, but not hours: past
+            # the limit it is stuck (it used to wait for the process forever and showed "startet …" all night)
+            self.started_at = time.time()
+            limit = IMAGE_START_LIMIT_S if conf["device"] != "cpu" else IMAGE_START_LIMIT_CPU_S
+            ready = False
+            while job == self.job and proc.poll() is None and time.time() - self.started_at < limit:
                 try:
                     with urllib.request.urlopen(health, timeout=2) as r:
                         if r.status == 200:
                             self._set("ready")
-                            fails = 0
+                            fails, ready = 0, True
                             break
                 except Exception:  # noqa: BLE001 - still loading
                     pass
                 time.sleep(1)
+            self.started_at = 0
+            if not ready and proc.poll() is None and job == self.job:
+                last = self._last_line()
+                proc.terminate()
+                try:
+                    proc.wait(timeout=20)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                self._set("error", f"{IMAGE_ENGINES[engine]} hat nach {limit // 60} Min. noch nicht geantwortet und "
+                                   f"wurde beendet{': ' + last if last else ''}. Log: {logf}")
+                return
             proc.wait()
             if job != self.job:
                 return
