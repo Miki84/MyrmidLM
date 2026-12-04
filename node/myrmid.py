@@ -8860,6 +8860,20 @@ class ImageService:
         return cmd, envp
 
     def _run(self, job: int) -> None:
+        """Runs the engine; anything that breaks in here (a start that fails, a file it can't open ...) ends up in
+        the card as an error with its reason, not as a state that never changes ("startet …" all night)."""
+        import traceback
+
+        try:
+            self._run_engine(job)
+        except Exception as e:  # noqa: BLE001
+            log("Bilder: " + "".join(traceback.format_exception(type(e), e, e.__traceback__))[-1500:])
+            if job == self.job:
+                self.started_at = 0
+                self._set("error", f"{IMAGE_ENGINES.get(self.conf.get('engine'), 'Bilder')} ließ sich nicht starten: "
+                                   f"{type(e).__name__}: {e}"[:400])
+
+    def _run_engine(self, job: int) -> None:
         import threading
         import urllib.request
 
