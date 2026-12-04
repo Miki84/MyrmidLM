@@ -6823,6 +6823,17 @@ def _cuda12_nvcc() -> Optional[Path]:
     return None
 
 
+def _find_nvcc() -> Optional[Path]:
+    """Any CUDA toolkit's nvcc the host (no root) can build with: PATH, /usr/local/cuda, /usr/local/cuda-*."""
+    found = shutil.which("nvcc")
+    if found:
+        return Path(found)
+    for root in [Path("/usr/local/cuda")] + sorted(Path("/usr/local").glob("cuda-*"), reverse=True):
+        if (root / "bin" / "nvcc").is_file():
+            return root / "bin" / "nvcc"
+    return None
+
+
 def _cuda12_install() -> Path:
     """Fetches CUDA 12.9 and unpacks only the toolkit to /usr/local/cuda-12.9 (root only). NVIDIA's installer is
     not run: on Ubuntu 26.04 it misses libxml2.so.2; the driver is left alone."""
@@ -8902,6 +8913,16 @@ class ImageService:
         engine = conf["engine"]
         if not self.installed(engine) and not self._install(job, engine):
             return
+        if conf["device"] != "cpu" and self.built_backend(engine) == "cpu" and engine == "sdcpp" and _find_nvcc():
+            # built for the CPU back when no toolkit was found (or only for the CPU being asked for): there is one
+            # now, so build again for CUDA instead of telling the user to delete the folder
+            log(f"Bilder: {IMAGE_ENGINES[engine]} was built for the CPU, a GPU is wanted and CUDA is there: rebuilding")
+            try:
+                (self.engine_dir(engine) / "backend").unlink()
+            except OSError:
+                pass
+            if not self._install(job, engine):
+                return
         if conf["device"] != "cpu" and self.built_backend(engine) == "cpu":
             self._set("error", f"{IMAGE_ENGINES[engine]} wurde ohne GPU-Unterstützung eingerichtet (kein CUDA-Toolkit "
                                "oder Treiber zu alt): Gerät auf CPU stellen oder Toolkit/Treiber aktualisieren und "

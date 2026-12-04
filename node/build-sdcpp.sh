@@ -35,7 +35,24 @@ if [[ -e "$BUILD/bin/sd-server" && ! -x "$BUILD/bin/sd-server" ]]; then
 fi
 have() { command -v "$1" >/dev/null 2>&1; }
 
-if ! have nvcc && [[ -x /usr/local/cuda/bin/nvcc ]]; then export PATH="/usr/local/cuda/bin:$PATH"; fi
+# nvcc: in PATH, /usr/local/cuda, else a versioned toolkit (/usr/local/cuda-12.9 is what MyrmidLM sets up for
+# Strata on Pascal/Volta). A card older than Turing (V100, P40 ...) needs CUDA 12: CUDA 13 dropped them.
+cc_min="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | tr -d '. ' | grep -E '^[0-9]+$' | sort -n | head -1 || true)"
+nvcc_ver() { "$1" --version 2>/dev/null | grep -oE 'release [0-9]+' | grep -oE '[0-9]+$' || true; }
+pick=""
+for c in "$(command -v nvcc || true)" /usr/local/cuda/bin/nvcc $(ls -d /usr/local/cuda-*/bin/nvcc 2>/dev/null | sort -rV); do
+    [[ -n "$c" && -x "$c" ]] || continue
+    v="$(nvcc_ver "$c")"
+    if [[ -n "$cc_min" && -n "$v" ]] && (( cc_min < 75 && v >= 13 )); then
+        [[ -n "$pick" ]] || pick="$c"   # only if nothing better turns up
+        continue
+    fi
+    pick="$c"; break
+done
+if [[ -n "$pick" ]]; then
+    export PATH="$(dirname "$pick"):$PATH"
+    export CUDACXX="$pick"
+fi
 backend=cpu
 if have nvcc && have nvidia-smi && nvidia-smi -L >/dev/null 2>&1; then
     backend=cuda
@@ -70,6 +87,31 @@ case "$backend" in
             archs="$keep"
         fi
         echo "==> CUDA-Architekturen: ${archs:-75;80;86;89}"
+        echo "==> CUDA: $(command -v nvcc) (Version $nvcc_major)"
+        if (( nvcc_major == 12 )); then
+            # CUDA 12 takes GCC up to 14 (newer distributions have 15)
+            gcc_major="$(gcc -dumpversion 2>/dev/null | cut -d. -f1 || echo 0)"
+            if (( gcc_major > 14 )); then
+                for v in 14 13 12; do
+                    if [[ -x "/usr/bin/g++-$v" ]]; then
+                        echo "==> Host-Compiler für CUDA 12: g++-$v"
+                        export CUDAHOSTCXX="/usr/bin/g++-$v"
+                        flags+=(-DCMAKE_CUDA_HOST_COMPILER="/usr/bin/g++-$v")
+                        break
+                    fi
+                done
+                [[ -n "${CUDAHOSTCXX:-}" ]] || { echo "FEHLER: GCC $gcc_major ist für CUDA 12 zu neu und g++-14 fehlt: sudo apt install g++-14"; exit 1; }
+            fi
+            # glibc 2.41+ declares sinpi/cospi/rsqrt noexcept, CUDA 12's header not: MyrmidLM patches it when it
+            # sets up Strata (root); without that the build fails with "exception specification is incompatible"
+            mf="$(dirname "$(dirname "$(readlink -f "$(command -v nvcc)")")")/targets/x86_64-linux/include/crt/math_functions.h"
+            if grep -q 'cospi' /usr/include/x86_64-linux-gnu/bits/mathcalls.h 2>/dev/null && [[ -f "$mf" ]] \
+                && grep -qE '\bcospi\(double x\);' "$mf"; then
+                echo "FEHLER: CUDA 12 passt noch nicht zur glibc dieses Systems ($mf)."
+                echo "    Einmal als root: sudo myrmid strata setup (passt den Header an), dann Bilder neu einschalten."
+                exit 1
+            fi
+        fi
         flags+=(-DSD_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="${archs:-75;80;86;89}") ;;
     vulkan) flags+=(-DSD_VULKAN=ON) ;;
 esac
