@@ -436,6 +436,7 @@
 .strata-set { border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; }
 .strata-set summary { cursor: pointer; font-size: .9rem; }
 .strata-set .kv { align-items: flex-end; gap: 10px; flex-wrap: wrap; }
+.nv-err { border-color: color-mix(in srgb, var(--bad) 55%, var(--line)); background: color-mix(in srgb, var(--bad) 10%, transparent); }
 .ext-prog .progress { margin: 6px 0 4px; }
 .progress.indet i { width: 30%; animation: indet 1.6s ease-in-out infinite; }
 @keyframes indet { 0% { margin-left: -30%; } 100% { margin-left: 100%; } }
@@ -1462,6 +1463,12 @@ function renderCharts(s) {
   $("c-gpu-now").textContent = nowVals.length ? `max. ${nf(Math.max(...nowVals), 0)} %` : "";
 }
 
+function nvErr(e) {
+  if (!e) return "";
+  if (e.kind === "mismatch") return `<div class="strata-inst nv-err"><b>NVIDIA-Treiber wurde aktualisiert, Neustart nötig.</b>
+    <div class="note">Installiert ist ${esc(e.installed || "eine neue Version")}, geladen noch ${esc(e.loaded || "die alte")} (meist durch die automatischen Ubuntu-Updates). Laufende Modelle rechnen weiter, aber nichts Neues bekommt eine GPU, und die GPU-Werte fehlen. Abhilfe: den PC neu starten (<code>sudo reboot</code>); MyrmidLM startet danach alles wieder.</div></div>`;
+  return `<div class="strata-inst nv-err"><b>nvidia-smi liefert keine Werte.</b> <span class="note">${esc(e.text || "")}${e.loaded ? ` · Treiber geladen: ${esc(e.loaded)}` : ""}</span></div>`;
+}
 function extLog(p, key) {
   if (!(p.tail || []).length) return "";
   return `<details class="ext-log" data-open-key="${esc(key)}"${hostOpen[key] ? " open" : ""}><summary>Log anzeigen</summary><pre>${esc(p.tail.join("\n"))}</pre></details>`;
@@ -1905,7 +1912,7 @@ function renderHosts(s) {
     return `<article class="host" data-id="${esc(x.id)}">
       <div class="host-top"><div><h3>${esc(x.name)}</h3><div class="sub">${esc(x.addr)}${x.gpu ? " · " + esc(x.gpu) : gpus ? " · " + gpus : ""}</div></div>
         <div class="pills">${x.online === undefined ? "" : `<div class="pill net ${x.online ? "on" : x.slow ? "slow" : "off"}" title="${x.online ? "Antwortet dem Master" : x.slow ? "Hat zuletzt nicht geantwortet (lädt oder ist ausgelastet?)" : x.asleep ? "Schläft oder ist aus: wird bei Bedarf per Wake-on-LAN geweckt" : "Antwortet nicht"}${x.seen_ago != null ? ` · zuletzt gesehen vor ${x.seen_ago < 120 ? x.seen_ago + " s" : Math.round(x.seen_ago / 60) + " min"}` : ""}">${x.online ? "online" : x.slow ? "antwortet langsam" : "offline"}</div>`}<div class="pill" title="Was das Modell gerade tut"><span class="dot ${cls}"></span><span>${txt}</span></div></div></div>
-      ${now}${prog}${x.error ? `<div class="note bad">${esc(x.error)}</div>` : ""}${x.note ? `<div class="note">${esc(x.note)}</div>` : ""}${extProg}${hostStats(x)}${layoutRow}
+      ${now}${prog}${x.error ? `<div class="note bad">${esc(x.error)}</div>` : ""}${x.note ? `<div class="note">${esc(x.note)}</div>` : ""}${nvErr(x.nvidia_error)}${extProg}${hostStats(x)}${layoutRow}
       ${maintRow.replace(/<\/div>$/, "")}${roleBtn}</div>${x.asleep ? sleepRow : ""}
       <details class="host-more"${hostOpen[x.id + ":more"] ?? Object.keys(hostEdits[x.id] || {}).length > 0 ? " open" : ""}><summary>${moreSummary}</summary>
       ${embedRow}${imageRow}${x.asleep ? "" : sleepRow}${powerRow}

@@ -461,6 +461,21 @@ install_nvidia_smi() {
     esac
 }
 
+# Keeps apt on driver branch 580 (newer ones drop these cards; updates within 580 still come).
+# Same text as NVIDIA_PIN_TEXT in myrmid, which keeps it up to date on every update.
+nvidia_pin_580() {
+    [[ -d /etc/apt/preferences.d ]] || return 0
+    local f=/etc/apt/preferences.d/myrmid-nvidia-580
+    srun tee "$f" >/dev/null <<'PIN'
+# MyrmidLM: this PC has an NVIDIA card older than Turing (Maxwell, Pascal, Volta). Their last driver
+# branch is 580: newer branches (590 and up) are kept out, updates within 580 still come.
+# Remove this file only when no such card is left in the PC.
+Package: /^(nvidia|libnvidia|xserver-xorg-video-nvidia|linux-(modules|objects|signatures)-nvidia)-([a-z0-9]+-)*(59[0-9]|[6-9][0-9][0-9])(-.*)?$/
+Pin: release *
+Pin-Priority: -1
+PIN
+    ok "Treiber bleibt auf Zweig 580 (apt nimmt keinen neueren, der diese Karte nicht mehr kennt)"
+}
 nv_old_gen() { [[ "$1" == maxwell || "$1" == pascal || "$1" == volta ]]; }
 
 # Version of the running driver (595.99.02), from nvidia-smi or the kernel module.
@@ -685,7 +700,8 @@ if has_vendor nvidia && [[ $RUN_DOCKER -eq 0 ]]; then
     case "$NV_GEN" in
         fermi) warn "Fermi-Karten unterstützt kein aktueller NVIDIA-Treiber mehr; die Karte bleibt ungenutzt." ;;
         kepler) info "Kepler-Karte: nur der Legacy-Treiber 470, kein aktuelles CUDA. Genutzt wird sie über Vulkan." ;;
-        maxwell|pascal|volta) info "Ältere Karte: Treiber bis Version 580, CUDA höchstens 12.x (CUDA 13 kennt sie nicht mehr)." ;;
+        maxwell|pascal|volta) info "Ältere Karte: Treiber bis Version 580, CUDA höchstens 12.x (CUDA 13 kennt sie nicht mehr)."
+            nvidia_pin_580 ;;
     esac
     if [[ "$NV_GEN" != fermi ]] && have nvidia-smi && nvidia-smi 2>&1 | grep -q "version mismatch"; then
         warn "Der NVIDIA-Treiber wurde gerade aktualisiert, läuft aber noch in der alten Version (Driver/library version mismatch)."

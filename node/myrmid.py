@@ -3596,6 +3596,7 @@ class SystemStats:
 
     def __init__(self, devices: Optional[list[Device]] = None):
         self.devices = devices or []
+        self.nvidia_error: Optional[dict] = None  # why nvidia-smi gave nothing (driver updated, not rebooted ...)
         self._cpu = self._read_cpu()
         self._net = (time.time(), _net_bytes(None))
 
@@ -3644,8 +3645,9 @@ class SystemStats:
                     ["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total,"
                      "temperature.gpu,power.draw,pcie.link.gen.max,pcie.link.width.current,pcie.link.width.max",
                      "--format=csv,noheader,nounits"],
-                    capture_output=True, text=True, timeout=5).stdout
-                for line in res.strip().splitlines():
+                    capture_output=True, text=True, timeout=5)
+                self.nvidia_error = nvidia_problem(res.stdout + res.stderr) if res.returncode else None
+                for line in (res.stdout.strip().splitlines() if not res.returncode else []):
                     f = [x.strip() for x in line.split(",")]
                     out.append({"name": f[0], "vendor": "NVIDIA", "index": len(out), "util_pct": _num(f[1]),
                                 "mem_used_mb": _num(f[2]), "mem_total_mb": _num(f[3]),
@@ -3683,6 +3685,22 @@ class SystemStats:
             if g["mem_total_mb"] or g["util_pct"] is not None:
                 out.append(g)
         return out
+
+
+def nvidia_problem(text: str) -> Optional[dict]:
+    """Why nvidia-smi gave no values, for the host card. The usual one: the driver was updated (unattended-upgrades)
+    while the old kernel module is still loaded; running models go on, nothing new gets a GPU until a reboot."""
+    loaded = ""
+    try:
+        m = re.search(r"Kernel Module(?: for [^ ]+)?\s+([0-9.]+)", Path("/proc/driver/nvidia/version").read_text())
+        loaded = m.group(1) if m else ""
+    except OSError:
+        pass
+    if "version mismatch" in text.lower():
+        m = re.search(r"NVML library version:\s*([0-9.]+)", text)
+        return {"kind": "mismatch", "loaded": loaded, "installed": m.group(1) if m else ""}
+    first = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+    return {"kind": "other", "loaded": loaded, "text": first[:200]} if first else None
 
 
 PCIE_GEN = {"2.5": 1, "5.0": 2, "8.0": 3, "16.0": 4, "32.0": 5, "64.0": 6}  # GT/s → generation
@@ -4908,6 +4926,57 @@ def _switch_link(version: str) -> None:
     os.replace(tmp, link)  # atomic: a service starting now gets the old or the new release, never none
 
 
+# Maxwell, Pascal and Volta (compute capability below 7.5): NVIDIA's last driver branch for them is 580. With such
+# a card in the PC, apt must not move to a newer branch (590+ would leave it without a driver after the next boot);
+# updates inside 580 stay allowed. Written on install and on every update (root), removed when no such card is left.
+NVIDIA_PIN = Path("/etc/apt/preferences.d/myrmid-nvidia-580")
+NVIDIA_PIN_TEXT = """# MyrmidLM: this PC has an NVIDIA card older than Turing (Maxwell, Pascal, Volta). Their last driver
+# branch is 580: newer branches (590 and up) are kept out, updates within 580 still come.
+# Remove this file only when no such card is left in the PC.
+Package: /^(nvidia|libnvidia|xserver-xorg-video-nvidia|linux-(modules|objects|signatures)-nvidia)-([a-z0-9]+-)*(59[0-9]|[6-9][0-9][0-9])(-.*)?$/
+Pin: release *
+Pin-Priority: -1
+"""
+
+
+def nvidia_old_cards() -> Optional[list[str]]:
+    """The NVIDIA cards older than Turing ([] for none), or None when nvidia-smi can't tell (no driver, mismatch)."""
+    if not shutil.which("nvidia-smi"):
+        return None
+    try:
+        r = subprocess.run(["nvidia-smi", "--query-gpu=name,compute_cap", "--format=csv,noheader"],
+                           capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode:
+        return None
+    old = []
+    for line in r.stdout.splitlines():
+        name, _, cc = line.rpartition(",")
+        try:
+            if float(cc.strip()) < 7.5:
+                old.append(name.strip())
+        except ValueError:
+            continue
+    return old
+
+
+def nvidia_driver_pin() -> None:
+    """Keeps apt on driver branch 580 while an older card is in the PC (root; apt systems only)."""
+    if not Path("/etc/apt/preferences.d").is_dir():
+        return
+    old = nvidia_old_cards()
+    if old is None:
+        return  # can't tell right now: leave it as it is
+    if old:
+        if not NVIDIA_PIN.exists() or NVIDIA_PIN.read_text() != NVIDIA_PIN_TEXT:
+            NVIDIA_PIN.write_text(NVIDIA_PIN_TEXT)
+            log(f"NVIDIA: driver kept on branch 580 for {', '.join(sorted(set(old)))} ({NVIDIA_PIN})")
+    elif NVIDIA_PIN.exists() and "MyrmidLM" in NVIDIA_PIN.read_text():
+        NVIDIA_PIN.unlink()
+        log("NVIDIA: no card older than Turing left, driver branch no longer kept on 580")
+
+
 HOST_EXEC_PATHS = "ExecPaths=-/var/cache/myrmid -/var/cache/private/myrmid -/var/lib/myrmid -/var/lib/private/myrmid"
 
 
@@ -4949,6 +5018,10 @@ def _install_units(release: Path) -> None:
                 changed = True
         except OSError as e:
             log(f"Update: memlock drop-in for {u} failed: {e}")
+    try:
+        nvidia_driver_pin()
+    except OSError as e:
+        log(f"Update: NVIDIA driver pin failed: {e}")
     # The host builds and starts its image engine (sd-server, ComfyUI's venv) in its cache directory. Newer
     # systemd mounts a DynamicUser service's directories noexec, so starting them fails with "Permission denied"
     # although the build went through. ExecPaths= mounts them executable again.
@@ -7550,6 +7623,8 @@ class HostAgent:
         # Strata and Maya serve llama.cpp's /metrics too (running and waiting requests)
         st["metrics"] = self._metrics()
         st["stats"] = self.stats.sample()
+        if self.stats.nvidia_error:
+            st["nvidia_error"] = self.stats.nvidia_error
         job = getattr(self, "ext_job", None)
         if job and job[1] in ("update", "add-model", "reconfigure"):
             jx, action, at = job
@@ -12031,7 +12106,8 @@ class HostManager:
                                                        "estimate_tps", "progress", "models", "stats", "layout",
                                                        "gpus", "layout_owner", "slot", "gpu", "switching", "tune_job", "tuned", "groups", "group", "nv_index",
                                                        "note", "snapshots", "rollback", "engine", "strata", "strata_install", "maya", "maya_install", "polystrata", "polystrata_install", "ninfer", "ninfer_install", "vllm", "vllm_install", "spec_info",
-                                                       "embed", "image", "power", "ext_progress")},
+                                                       "embed", "image", "power", "ext_progress",
+                                                       "nvidia_error")},
                               "busy": (st.get("metrics") or {}).get("requests_processing"),
                               "waiting": (st.get("metrics") or {}).get("requests_deferred")})
                 if h.get("error"):
