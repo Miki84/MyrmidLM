@@ -36,6 +36,7 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 from dataclasses import dataclass, field
@@ -6145,16 +6146,27 @@ def strata_failure_line(tail: list[str]) -> str:
                 lines[-1] if lines else "")
 
 
+_STRATA_REQ_LOCK = threading.Lock()
+
+
 def strata_request(action: str, x: Optional["Ext"] = None, **kw) -> float:
-    """Asks root (myrmid-strata-request.service) to start, stop or update Strata. Returns the request's time."""
-    import threading
+    """Asks root (myrmid-strata-request.service) to start, stop or update Strata. Returns the request's time.
+
+    One request file per engine: a newer request replaces one root has not taken yet. That is right for start after
+    stop, but "info" (only the list of configurations, which root writes after every request anyway) must not
+    replace anything: after a reboot /run is empty, the host's status asks for it in the same second as the start
+    of the last model, and root then listed the configurations and started nothing ("Strata startet nicht")."""
+    import threading as _t
 
     at = time.time()
-    tmp = _cx(x).req.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")  # two threads may ask at once
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump({"action": action, "at": at, **kw}, f)
-    os.replace(tmp, _cx(x).req)
+    with _STRATA_REQ_LOCK:
+        if action == "info" and _cx(x).req.exists():
+            return at  # something is pending: its answer brings the list too
+        tmp = _cx(x).req.with_suffix(f".{os.getpid()}.{_t.get_ident()}.tmp")  # two threads may ask at once
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump({"action": action, "at": at, **kw}, f)
+        os.replace(tmp, _cx(x).req)
     return at
 
 
