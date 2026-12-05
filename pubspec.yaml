@@ -1,7 +1,7 @@
 name: privatelm
 description: AI Chat — Local/Cloud LLM Assistant
 publish_to: "none"
-version: 2.23.0+126
+version: 2.23.1+127
 
 environment:
   sdk: ">=3.3.0 <4.0.0"
