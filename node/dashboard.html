@@ -744,6 +744,18 @@ table.req tr.bg-task td { opacity: .72; }
         <pre>myrmid --version
 myrmid detect          # Geräte, freier Speicher, Bandbreite</pre>
       </details>
+      <details class="help-card" open><summary>Host oder Worker an den Master anbinden</summary>
+        <p>Auf dem neuen PC (normaler Benutzer mit sudo-Rechten). Das Skript sucht den Master per mDNS im Netz; sieht der Master den PC, nimmt er ihn auf und gibt ihm seinen Schlüssel. Danach steht er im Dashboard unter „Hosts“ (bzw. bei den Workern).</p>
+        <pre>curl -fsSL https://raw.githubusercontent.com/Miki84/MyrmidLM/main/install.sh | bash -s -- --role host</pre>
+        <p>Als Worker: <code>--role worker</code>. Ohne Rückfragen: <code>--yes</code> anhängen.</p>
+        <p><b>Master wird nicht gefunden</b> (VPN, anderes Netz, Gast-WLAN): Schlüssel auf dem Master anzeigen und beides von Hand angeben. <code>--master-ip</code> öffnet die Ports des PCs zugleich nur für den Master.</p>
+        <pre>sudo myrmid key    # auf dem Master</pre>
+        <pre>curl -fsSL https://raw.githubusercontent.com/Miki84/MyrmidLM/main/install.sh | bash -s -- --role host --master-ip IP-DES-MASTERS --cluster-key SCHLÜSSEL</pre>
+        <p><b>Gehört der PC schon zu einem anderen Master:</b> ihn davon lösen, dann nimmt ihn der Master auf, der ihn als Nächstes sieht.</p>
+        <pre>sudo rm -f /var/lib/myrmid/myrmid/cluster_key /etc/myrmid/cluster_key
+sudo systemctl restart myrmid-host    # bzw. myrmid-worker</pre>
+        <p><b>Schon als Worker installiert:</b> nichts neu installieren, in seiner Karte „Zum Host machen“ (und umgekehrt „Zum Worker machen“).</p>
+      </details>
       <details class="help-card"><summary>Updates</summary>
         <p>Am einfachsten im Bereich <b>Version</b> der Übersicht: „Jetzt prüfen“, warten bis alle PCs gebaut haben, dann „Jetzt auf … umstellen“. Mit „Automatisch aktualisieren“ passiert das nachts, sobald zwei Minuten lang keine Anfrage läuft. Kommt ein Dienst danach nicht hoch, geht der PC von selbst zurück.</p>
         <pre>myrmid update                # Stand
