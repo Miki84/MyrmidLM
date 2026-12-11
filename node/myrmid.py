@@ -4237,7 +4237,8 @@ class Dashboard:
         handler = _json_handler({"/": lambda: (page, "text/html; charset=utf-8"),
                                  "/api/status": self.status,
                                  "/api/monitor": lambda: self.router.monitor() if self.router else {"requests": []},
-                                 "/api/keys": lambda: self.router.keys_list() if self.router else {"keys": []}},
+                                 "/api/keys": lambda: self.router.keys_list() if self.router else {"keys": []},
+                                 "/api/stats": lambda: self.router.stats_report() if self.router else {"ranges": {}}},
                                 {"/api/bench": lambda body: self.run_bench(),
                                  "/api/router": self.set_router,
                                  "/api/rebalance": self.sup.api,
@@ -10003,6 +10004,9 @@ ROLE_WORDS = {"fast": ("fast", "schnell", "small"), "big": ("big", "large", "gro
 ROUTER_EXAMPLES = CONFIG_DIR / "router-examples.json"
 ROUTER_EXTERNAL = CONFIG_DIR / "external.json"  # other OpenAI servers in the router (Strata, vLLM, ...)
 ROUTER_SUBJECTS = CONFIG_DIR / "router-subjects.json"  # subjects (programming, reports ...) -> a model by name
+STATS_FILE = CONFIG_DIR / "stats.json"  # the router's use over time: per day, hour, model, key, client; last requests
+STATS_DAYS, STATS_HOURS, STATS_RECENT = 400, 72, 300
+STATS_FIELDS = ("n", "prompt", "reused", "output", "pp_ms", "tg_ms", "secs", "errors", "images")
 API_KEYS = CONFIG_DIR / "api-keys.json"  # the router's keys beside the master's own: name, hash, use (0600)
 API_KEY_DAYS = 400  # how many days of use per key are kept (a year and a bit, for "30 Tage" and the year)
 # Subjects: a request whose text has the subject's words goes to its model (by name). Off until switched on, and a
@@ -10152,6 +10156,11 @@ class Router:
         self.reqlog: collections.deque = collections.deque(maxlen=500)
         self.reqtotals = {"since": int(time.time()), "n": 0, "prompt": 0, "reused": 0, "output": 0,
                           "pp_ms": 0.0, "tg_ms": 0.0}
+        # Kept across restarts (STATS_FILE): sums per day, hour, model, key and client, and the last requests
+        self.stats = self._load_stats()
+        self.stats_dirty = False
+        self.stats_saved = time.time()
+        self.reqlog.extend(self.stats.get("recent") or [])
         self.waker = None  # callback(backend) -> backend once awake, or None: wake a sleeping host
         self.last_request = 0.0  # when the last request came in (updates wait for a quiet moment)
         self.prefer_fast = False  # within a group: the fastest first, slower ones only when it is busy
@@ -10260,6 +10269,7 @@ class Router:
     def _save_keys(self, now: bool = False) -> None:
         """Written at once after a change by the admin, at most every 30 s for the use counters."""
         if not now and time.time() - self.keys_dirty < 30:
+            self.keys_pending = True  # flush_loop writes it a little later
             return
         self.keys_dirty = time.time()
         try:
@@ -10271,6 +10281,119 @@ class Router:
             tmp.replace(API_KEYS)
         except OSError as e:
             log(f"API keys: not saved ({e})")
+
+    @staticmethod
+    def _load_stats() -> dict:
+        try:
+            st = json.loads(STATS_FILE.read_text())
+            if isinstance(st, dict) and isinstance(st.get("days"), dict):
+                st.setdefault("total", {})
+                st.setdefault("hours", {})
+                st.setdefault("since", int(time.time()))
+                return st
+        except (OSError, ValueError):
+            pass
+        return {"since": int(time.time()), "total": {}, "days": {}, "hours": {}, "recent": []}
+
+    @staticmethod
+    def _bucket_add(b: dict, e: dict, pp_ms: float, tg_ms: float) -> None:
+        b["n"] = b.get("n", 0) + 1
+        for f in ("prompt", "reused", "output"):
+            b[f] = b.get(f, 0) + int(e.get(f) or 0)
+        b["pp_ms"] = round(b.get("pp_ms", 0) + pp_ms, 1)
+        b["tg_ms"] = round(b.get("tg_ms", 0) + tg_ms, 1)
+        b["secs"] = round(b.get("secs", 0) + float(e.get("secs") or 0), 1)
+        b["errors"] = b.get("errors", 0) + (1 if (e.get("status") or 0) >= 400 else 0)
+        b["images"] = b.get("images", 0) + (1 if e.get("image") else 0)
+
+    def _stats_add(self, e: dict, pp_ms: float, tg_ms: float) -> None:
+        """One request into the lasting statistics (caller holds the lock)."""
+        st = self.stats
+        lt = time.localtime(e["t"])
+        day, hour = time.strftime("%Y-%m-%d", lt), time.strftime("%Y-%m-%d %H", lt)
+        d = st["days"].setdefault(day, {})
+        who = e.get("key") or "ohne Key"
+        for b in (st["total"], d.setdefault("all", {}), d.setdefault("models", {}).setdefault(e.get("model") or "?", {}),
+                  d.setdefault("keys", {}).setdefault(who, {}),
+                  d.setdefault("clients", {}).setdefault(e.get("client") or "unbekannt", {}),
+                  st["hours"].setdefault(hour, {})):
+            self._bucket_add(b, e, pp_ms, tg_ms)
+        if len(st["days"]) > STATS_DAYS:
+            for k in sorted(st["days"])[:-STATS_DAYS]:
+                st["days"].pop(k, None)
+        if len(st["hours"]) > STATS_HOURS:
+            for k in sorted(st["hours"])[:-STATS_HOURS]:
+                st["hours"].pop(k, None)
+        self.stats_dirty = True
+
+    def _save_stats(self, now: bool = False) -> None:
+        """At most every 30 s while requests come in, and from flush_loop for the last ones."""
+        if not self.stats_dirty or (not now and time.time() - self.stats_saved < 30):
+            return
+        with self.lock:
+            self.stats["recent"] = list(self.reqlog)[-STATS_RECENT:]
+            text = json.dumps(self.stats, ensure_ascii=False, separators=(",", ":"))
+            self.stats_dirty, self.stats_saved = False, time.time()
+        try:
+            STATS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = STATS_FILE.with_suffix(".tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(text)
+            tmp.replace(STATS_FILE)
+        except OSError as e:
+            log(f"Statistics: not saved ({e})")
+
+    def flush_loop(self) -> None:
+        """Writes what the 30-second limits held back (statistics, key use), so a restart loses nothing."""
+        while True:
+            time.sleep(20)
+            try:
+                self._save_stats(now=True)
+                if getattr(self, "keys_pending", False):
+                    self.keys_pending = False
+                    self._save_keys(now=True)
+            except Exception as e:  # noqa: BLE001 - never stop the loop
+                log(f"Statistics: {e}")
+
+    def stats_report(self) -> dict:
+        """The dashboard's statistics: sums for today, 7, 30 days and all, per day (90 days), per hour (48 h), and
+        per model, key and client for each of those ranges."""
+        now = time.time()
+        today = time.strftime("%Y-%m-%d")
+        cut = {"today": today, "d7": time.strftime("%Y-%m-%d", time.localtime(now - 6 * 86400)),
+               "d30": time.strftime("%Y-%m-%d", time.localtime(now - 29 * 86400)), "all": ""}
+
+        def add(acc: dict, b: dict) -> None:
+            for f in STATS_FIELDS:
+                acc[f] = round(acc.get(f, 0) + (b.get(f) or 0), 1)
+
+        with self.lock:
+            st = json.loads(json.dumps(self.stats.get("days") or {}))
+            hours = dict(self.stats.get("hours") or {})
+            since = self.stats.get("since")
+            total = dict(self.stats.get("total") or {})
+        ranges = {}
+        for r, c in cut.items():
+            out = {"sum": {}, "models": {}, "keys": {}, "clients": {}}
+            for d, per in st.items():
+                if d < c:
+                    continue
+                add(out["sum"], per.get("all") or {})
+                for part in ("models", "keys", "clients"):
+                    for name, b in (per.get(part) or {}).items():
+                        add(out[part].setdefault(name, {}), b)
+            ranges[r] = out
+        ranges["all"]["sum"] = total or ranges["all"]["sum"]
+        days = []
+        for i in range(89, -1, -1):
+            d = time.strftime("%Y-%m-%d", time.localtime(now - i * 86400))
+            days.append({"d": d, **((st.get(d) or {}).get("all") or {})})
+        hrs = []
+        for i in range(47, -1, -1):
+            h = time.strftime("%Y-%m-%d %H", time.localtime(now - i * 3600))
+            hrs.append({"h": h, **(hours.get(h) or {})})
+        return {"since": since, "ranges": ranges, "days": days, "hours": hrs, "first_day": min(st) if st else None}
 
     def note_key_use(self, kid: str, model: str, prompt: int, reused: int, out: int, secs: float, ok: bool,
                      ip: str) -> None:
@@ -11479,6 +11602,8 @@ class Router:
             tot["output"] += out
             tot["pp_ms"] += float(t.get("prompt_ms") or 0)
             tot["tg_ms"] += float(t.get("predicted_ms") or 0)
+            self._stats_add(e, float(t.get("prompt_ms") or 0), float(t.get("predicted_ms") or 0))
+        self._save_stats()
         if key_id and key_id != "admin":
             self.note_key_use(key_id, e["model"], prompt, reused, out, e["secs"], status < 400, ip)
 
@@ -11505,6 +11630,7 @@ class Router:
         import threading
 
         threading.Thread(target=self.watch_health, daemon=True).start()
+        threading.Thread(target=self.flush_loop, daemon=True).start()
         return _start_http(host, port, self.handler()) is not None
 
 

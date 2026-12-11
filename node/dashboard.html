@@ -179,6 +179,19 @@
   #app.help > :not(header):not(#help) { display: none !important; }
   #app.keys > :not(header):not(#keys):not(#offline) { display: none !important; }
   #app:not(.keys) > #keys { display: none; }
+  #app.stats > :not(header):not(#stats):not(#offline) { display: none !important; }
+  #app:not(.stats) > #stats { display: none; }
+  .st-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 14px; }
+  .st-tiles .tile .sub { color: var(--muted); font-size: 12px; margin-bottom: 6px; }
+  .st-chart { width: 100%; height: 190px; display: block; }
+  .st-chart .stb { fill: var(--c0); }
+  .st-chart .stb.out { fill: var(--c1); }
+  .st-chart text { fill: var(--muted); font-size: 10px; }
+  .st-chart .grid { stroke: var(--line); stroke-width: 1; }
+  .st-legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--muted); margin: 6px 0 0; }
+  .st-legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+  .st-tables { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 14px; margin-top: 14px; }
+  .st-share { display: inline-block; height: 6px; border-radius: 3px; background: var(--c0); vertical-align: middle; margin-left: 6px; opacity: .8; }
   .keys-tab td { vertical-align: top; }
   .keys-tab td:first-child { white-space: normal; min-width: 210px; }
   .keys-tab tr.off td { opacity: .55; }
@@ -517,7 +530,7 @@ table.req tr.bg-task td { opacity: .72; }
 <div class="wrap" id="app">
   <header class="top">
     <div>
-      <div class="title-row"><svg class="logo" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="34" height="34" aria-hidden="true"><rect width="1024" height="1024" rx="224" fill="#0f1e28"/><defs><polygon id="hlogo" points="0,-118 102,-59 102,59 0,118 -102,59 -102,-59"/></defs><g stroke="#0f1e28" stroke-width="22"><use href="#hlogo" x="512" y="512" fill="#f0b54a"/><use href="#hlogo" x="512" y="282" fill="#4fc3b4"/><use href="#hlogo" x="512" y="742" fill="#4fc3b4" opacity=".75"/><use href="#hlogo" x="313" y="397" fill="#4fc3b4" opacity=".9"/><use href="#hlogo" x="711" y="397" fill="#4fc3b4" opacity=".6"/><use href="#hlogo" x="313" y="627" fill="#4fc3b4" opacity=".6"/><use href="#hlogo" x="711" y="627" fill="#4fc3b4" opacity=".9"/></g><g stroke="#0f1e28" stroke-width="18" stroke-linecap="round"><path d="M512 512 L512 282 M512 512 L512 742 M512 512 L313 397 M512 512 L711 397 M512 512 L313 627 M512 512 L711 627"/></g><g fill="#0f1e28"><circle cx="512" cy="512" r="40"/></g><g fill="#0f1e28"><circle cx="512" cy="282" r="26"/><circle cx="512" cy="742" r="26"/><circle cx="313" cy="397" r="26"/><circle cx="711" cy="397" r="26"/><circle cx="313" cy="627" r="26"/><circle cx="711" cy="627" r="26"/></g></svg><h1>MyrmidLM-Cluster</h1><span class="tabs" role="tablist"><button type="button" role="tab" id="tab-main" aria-selected="true">Übersicht</button><button type="button" role="tab" id="tab-mon" aria-selected="false">Monitor</button><button type="button" role="tab" id="tab-rig" aria-selected="false">Rig live</button><button type="button" role="tab" id="tab-keys" aria-selected="false">Zugänge</button><button type="button" role="tab" id="tab-help" aria-selected="false">Hilfe</button></span><button class="theme-btn" id="theme-btn" type="button" title="Design: automatisch (wie das System)">◐</button><a class="ver-badge" id="ver-badge" href="#update-panel" hidden></a><button class="btn quiet small chat-btn" id="chat-open" type="button">Chat testen</button></div>
+      <div class="title-row"><svg class="logo" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="34" height="34" aria-hidden="true"><rect width="1024" height="1024" rx="224" fill="#0f1e28"/><defs><polygon id="hlogo" points="0,-118 102,-59 102,59 0,118 -102,59 -102,-59"/></defs><g stroke="#0f1e28" stroke-width="22"><use href="#hlogo" x="512" y="512" fill="#f0b54a"/><use href="#hlogo" x="512" y="282" fill="#4fc3b4"/><use href="#hlogo" x="512" y="742" fill="#4fc3b4" opacity=".75"/><use href="#hlogo" x="313" y="397" fill="#4fc3b4" opacity=".9"/><use href="#hlogo" x="711" y="397" fill="#4fc3b4" opacity=".6"/><use href="#hlogo" x="313" y="627" fill="#4fc3b4" opacity=".6"/><use href="#hlogo" x="711" y="627" fill="#4fc3b4" opacity=".9"/></g><g stroke="#0f1e28" stroke-width="18" stroke-linecap="round"><path d="M512 512 L512 282 M512 512 L512 742 M512 512 L313 397 M512 512 L711 397 M512 512 L313 627 M512 512 L711 627"/></g><g fill="#0f1e28"><circle cx="512" cy="512" r="40"/></g><g fill="#0f1e28"><circle cx="512" cy="282" r="26"/><circle cx="512" cy="742" r="26"/><circle cx="313" cy="397" r="26"/><circle cx="711" cy="397" r="26"/><circle cx="313" cy="627" r="26"/><circle cx="711" cy="627" r="26"/></g></svg><h1>MyrmidLM-Cluster</h1><span class="tabs" role="tablist"><button type="button" role="tab" id="tab-main" aria-selected="true">Übersicht</button><button type="button" role="tab" id="tab-mon" aria-selected="false">Monitor</button><button type="button" role="tab" id="tab-rig" aria-selected="false">Rig live</button><button type="button" role="tab" id="tab-stats" aria-selected="false">Statistik</button><button type="button" role="tab" id="tab-keys" aria-selected="false">Zugänge</button><button type="button" role="tab" id="tab-help" aria-selected="false">Hilfe</button></span><button class="theme-btn" id="theme-btn" type="button" title="Design: automatisch (wie das System)">◐</button><a class="ver-badge" id="ver-badge" href="#update-panel" hidden></a><button class="btn quiet small chat-btn" id="chat-open" type="button">Chat testen</button></div>
       <div class="model" id="model">Verbinde mit dem Master …</div>
       <details class="model-switch" id="model-switch">
         <summary>Modell und Kontext</summary>
@@ -854,6 +867,17 @@ sudo timedatectl set-timezone Europe/Berlin</pre>
         <p><b>401 / invalid api key:</b> Key mit <code>sudo myrmid key</code> neu kopieren (Verwechslung 0/O, l/I). <b>503 / kein Modell:</b> Host schläft, ist in Wartung oder lädt noch: Host-Karte ansehen. <b>Speicherfehler beim Laden:</b> der Host versucht von selbst kleinere Stufen (weniger Cache, kleineres -ub, weniger Kontext) und zeigt es in der Karte; KV-Cache <code>q8_0</code> oder weniger Kontext hilft.</p>
       </details>
     </div>
+  </section>
+  <section id="stats" aria-label="Statistik: Nutzung über längere Zeit">
+    <div class="help-top"><div><h2 style="margin:0">Statistik</h2><div class="muted" style="font-size:13px" id="st-since">Alle Anfragen über den Master, dauerhaft gespeichert (auch über Neustarts).</div></div></div>
+    <div class="mon-pick" id="st-pick"><button type="button" data-st="today" aria-pressed="false">Heute</button><button type="button" data-st="d7" aria-pressed="false">7 Tage</button><button type="button" data-st="d30" aria-pressed="true">30 Tage</button><button type="button" data-st="all" aria-pressed="false">Gesamt</button></div>
+    <div class="st-tiles" id="st-tiles"></div>
+    <div class="panel"><div style="display:flex;justify-content:space-between;align-items:baseline;gap:10px;flex-wrap:wrap"><h3 style="margin:0" id="st-chart-title">Verlauf</h3>
+      <div class="mon-pick" id="st-series" style="margin:0"><button type="button" data-ser="tokens" aria-pressed="true">Token</button><button type="button" data-ser="n" aria-pressed="false">Anfragen</button><button type="button" data-ser="tg" aria-pressed="false">Tempo</button></div></div>
+      <svg class="st-chart" id="st-chart" viewBox="0 0 900 190" preserveAspectRatio="none" role="img" aria-label="Verlauf"></svg>
+      <div class="st-legend" id="st-legend"></div></div>
+    <div class="st-tables" id="st-tables"></div>
+    <p class="muted" style="font-size:12px">Gelesen: Token des Prompts, davon „aus dem Cache“ nicht neu gerechnet. Ø Tempo: nach Token gewichtet (Lesen nur die neu gerechneten Token). Gespeichert auf dem Master in <code>stats.json</code>: Tage 400 Tage lang, Stunden 72 Stunden, dazu die letzten 300 Anfragen für den Monitor.</p>
   </section>
   <section id="keys" aria-label="Zugänge: API-Keys und ihr Verbrauch">
     <div class="help-top"><div><h2 style="margin:0">Zugänge</h2><div class="muted" style="font-size:13px">Eigene API-Keys für Clients und Personen: Verbrauch je Key, sperren, löschen. Der Key des Masters bleibt der Admin-Key (<code id="k-admin">…</code>) und gilt weiter.</div></div></div>
@@ -2403,6 +2427,7 @@ function render(s) {
   if (location.hash === "#rig" && !render.rigOpened) { render.rigOpened = true; showTab("rig"); }
   if (location.hash === "#hilfe" && !render.helpOpened) { render.helpOpened = true; showTab("help"); }
   if (location.hash === "#zugaenge" && !render.keysOpened) { render.keysOpened = true; showTab("keys"); }
+  if (location.hash === "#statistik" && !render.statsOpened) { render.statsOpened = true; showTab("stats"); }
   rigCollect(s);
   renderRig(s);
 }
@@ -2421,8 +2446,11 @@ function showTab(tab) {
   $("tab-help").setAttribute("aria-selected", String(tab === "help"));
   $("app").classList.toggle("keys", tab === "keys");
   $("tab-keys").setAttribute("aria-selected", String(tab === "keys"));
+  $("app").classList.toggle("stats", tab === "stats");
+  $("tab-stats").setAttribute("aria-selected", String(tab === "stats"));
   if (tab === "keys") keysFetch();
-  const hash = { mon: "#monitor", rig: "#rig", help: "#hilfe", keys: "#zugaenge" }[tab] || "";
+  if (tab === "stats") stFetch();
+  const hash = { mon: "#monitor", rig: "#rig", help: "#hilfe", keys: "#zugaenge", stats: "#statistik" }[tab] || "";
   if (tab === "help") helpPrepare();
   if (location.hash !== hash) history.replaceState(null, "", hash || location.pathname);
   if (tab === "mon") monFetch();
@@ -2434,6 +2462,79 @@ $("tab-mon").addEventListener("click", () => showTab("mon"));
 $("tab-rig").addEventListener("click", () => showTab("rig"));
 $("tab-help").addEventListener("click", () => showTab("help"));
 $("tab-keys").addEventListener("click", () => showTab("keys"));
+$("tab-stats").addEventListener("click", () => showTab("stats"));
+
+// Statistik: the master's lasting use statistics (/api/stats)
+const stState = { data: null, range: "d30", series: "tokens", busy: false, at: 0 };
+async function stFetch() {
+  if (stState.busy) return;
+  stState.busy = true;
+  try { stState.data = await api("/api/stats"); stState.at = Date.now(); stRender(); } catch (e) { if (e.auth) $("login").hidden = false; }
+  stState.busy = false;
+}
+const stTok = (v) => !v ? "0" : v >= 1e9 ? nf(v / 1e9, 2) + " Mrd." : v >= 1e6 ? nf(v / 1e6, 1) + " Mio." : v >= 1e4 ? nf(v / 1e3, 0) + " Tsd." : nf(v, 0);
+const stRead = (b) => b && b.pp_ms > 0 ? ((b.prompt || 0) - (b.reused || 0)) / b.pp_ms * 1000 : null;
+const stWrite = (b) => b && b.tg_ms > 0 ? (b.output || 0) / b.tg_ms * 1000 : null;
+function stDur(s) { s = Math.round(s || 0); return s < 90 ? s + " s" : s < 5400 ? Math.round(s / 60) + " Min." : nf(s / 3600, 1) + " Std."; }
+function stRender() {
+  const d = stState.data; if (!d || !d.ranges) return;
+  const R = d.ranges[stState.range] || {}, b = R.sum || {};
+  $("st-since").textContent = `Alle Anfragen über den Master, dauerhaft gespeichert (auch über Neustarts)${d.since ? ", gezählt seit " + new Date(d.since * 1000).toLocaleDateString("de-DE") : ""}.`;
+  document.querySelectorAll("#st-pick button").forEach((x) => x.setAttribute("aria-pressed", String(x.dataset.st === stState.range)));
+  document.querySelectorAll("#st-series button").forEach((x) => x.setAttribute("aria-pressed", String(x.dataset.ser === stState.series)));
+  const rd = stRead(b), wr = stWrite(b), cache = b.prompt ? (b.reused || 0) / b.prompt * 100 : 0;
+  const tile = (h, big, sub) => `<div class="tile"><h4>${h}</h4><div class="big num">${big}</div><div class="sub">${sub || "&nbsp;"}</div></div>`;
+  $("st-tiles").innerHTML = tile("Anfragen", nf(b.n || 0, 0), b.errors ? `<span class="bad-text">${nf(b.errors, 0)} Fehler</span>` : b.n ? "ohne Fehler" : "")
+    + tile("Token gelesen", stTok(b.prompt), b.prompt ? `${nf(cache, 0)} % aus dem Cache` : "")
+    + tile("Token geschrieben", stTok(b.output), b.n ? `Ø ${nf((b.output || 0) / b.n, 0)} je Anfrage` : "")
+    + tile("Ø schreiben", wr ? nf(wr, 1) + " t/s" : "–", "nach Token gewichtet")
+    + tile("Ø lesen", rd ? nf(rd, 0) + " t/s" : "–", "neu gerechnete Token")
+    + tile("Rechenzeit", stDur(b.secs), b.images ? `${nf(b.images, 0)} mit Bild` : "");
+  // chart: per hour for "today", else per day
+  const hourly = stState.range === "today";
+  const nDays = stState.range === "d7" ? 7 : stState.range === "d30" ? 30 : 90;
+  const pts = hourly ? d.hours.slice(-24) : d.days.slice(-nDays);
+  const ser = stState.series;
+  const vals = pts.map((p) => ser === "n" ? [p.n || 0] : ser === "tg" ? [stWrite(p) || 0] : [Math.max(0, (p.prompt || 0) - (p.reused || 0)), p.output || 0]);
+  const step = ((m) => { const e = Math.pow(10, Math.floor(Math.log10(m))); return [1, 2, 2.5, 5, 10].map((f) => f * e).find((v) => v >= m); })(Math.max(1, ...vals.flat()) / 4);
+  const max = (ser === "n" ? Math.max(1, Math.ceil(step)) : step) * 4;
+  const W = 900, H = 190, L = 46, B = 22, T = 8, cw = (W - L) / pts.length;
+  let svg = "";
+  for (let i = 0; i <= 4; i++) {
+    const y = T + (H - B - T) * i / 4, v = max * (1 - i / 4);
+    svg += `<line class="grid" x1="${L}" x2="${W}" y1="${y}" y2="${y}"/><text x="${L - 6}" y="${y + 3}" text-anchor="end">${ser === "tg" ? nf(v, 0) : stTok(v)}</text>`;
+  }
+  pts.forEach((p, i) => {
+    const v = vals[i], x0 = L + i * cw + cw * 0.12, w = cw * 0.76 / v.length;
+    v.forEach((val, j) => {
+      const h = (H - B - T) * val / max;
+      const tip = hourly ? p.h.slice(11) + " Uhr" : new Date(p.d).toLocaleDateString("de-DE");
+      const what = ser === "n" ? `${nf(val, 0)} Anfragen` : ser === "tg" ? `Ø ${nf(val, 1)} t/s schreiben` : j ? `${stTok(val)} Token geschrieben` : `${stTok(val)} Token neu gelesen`;
+      svg += `<rect class="stb${v.length > 1 && j ? " out" : ""}" x="${x0 + j * w}" y="${H - B - h}" width="${Math.max(1, w - 1)}" height="${Math.max(0, h)}"><title>${tip}: ${what}</title></rect>`;
+    });
+    const every = pts.length > 40 ? 10 : pts.length > 20 ? 5 : pts.length > 12 ? 2 : 1;
+    if (i % every === 0 || i === pts.length - 1) {
+      const lab = hourly ? p.h.slice(11) + "h" : p.d.slice(8, 10) + "." + p.d.slice(5, 7) + ".";
+      svg += `<text x="${L + i * cw + cw / 2}" y="${H - 6}" text-anchor="middle">${lab}</text>`;
+    }
+  });
+  $("st-chart").innerHTML = svg;
+  $("st-chart-title").textContent = (hourly ? "Letzte 24 Stunden" : `Letzte ${nDays} Tage`);
+  $("st-legend").innerHTML = ser === "tokens" ? '<span><i style="background:var(--c0)"></i>neu gelesen (ohne Cache)</span><span><i style="background:var(--c1)"></i>geschrieben</span>'
+    : ser === "n" ? '<span><i style="background:var(--c0)"></i>Anfragen</span>' : '<span><i style="background:var(--c0)"></i>Ø Tempo beim Schreiben (t/s)</span>';
+  // tables
+  const table = (title, obj, head) => {
+    const rows = Object.entries(obj || {}).sort((a, x) => (x[1].output || 0) + (x[1].prompt || 0) / 50 - ((a[1].output || 0) + (a[1].prompt || 0) / 50));
+    const tot = rows.reduce((a, [, v]) => a + (v.output || 0), 0) || 1;
+    return `<div class="panel"><h3 style="margin:0 0 8px">${title}</h3><div style="overflow-x:auto"><table class="req"><thead><tr><th>${head}</th><th class="num">Anfragen</th><th class="num">gelesen</th><th class="num">geschrieben</th><th class="num">Ø schreiben</th></tr></thead><tbody>${
+      rows.length ? rows.map(([k, v]) => `<tr><td class="mname" title="${esc(k)}">${esc(k)}</td><td class="num">${nf(v.n || 0, 0)}${v.errors ? ` <span class="bad-text">(${nf(v.errors, 0)})</span>` : ""}</td><td class="num">${stTok(v.prompt)}</td><td class="num">${stTok(v.output)}<span class="st-share" style="width:${Math.round(40 * (v.output || 0) / tot)}px"></span></td><td class="num">${stWrite(v) ? nf(stWrite(v), 1) + " t/s" : "–"}</td></tr>`).join("")
+      : '<tr><td colspan="5" class="muted">keine Anfragen in diesem Zeitraum</td></tr>'}</tbody></table></div></div>`;
+  };
+  $("st-tables").innerHTML = table("Modelle", R.models, "Modell") + table("Zugänge", R.keys, "Key") + table("Clients", R.clients, "Client");
+}
+$("st-pick").addEventListener("click", (ev) => { const b = ev.target.closest("[data-st]"); if (b) { stState.range = b.dataset.st; stRender(); } });
+$("st-series").addEventListener("click", (ev) => { const b = ev.target.closest("[data-ser]"); if (b) { stState.series = b.dataset.ser; stRender(); } });
+setInterval(() => { if ($("app").classList.contains("stats") && Date.now() - stState.at > 30000) stFetch(); }, 5000);
 
 // Zugänge: own API keys and their use
 const keysState = { data: null, open: {}, lim: {}, busy: false };
