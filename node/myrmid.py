@@ -10306,6 +10306,14 @@ class Router:
         b["errors"] = b.get("errors", 0) + (1 if (e.get("status") or 0) >= 400 else 0)
         b["images"] = b.get("images", 0) + (1 if e.get("image") else 0)
 
+    @staticmethod
+    def _stats_origin(e: dict) -> str:
+        """Where a request came from, for the statistics: the PC (host name, else IP) and, when the program
+        sent a known User-Agent, that program: "cphubdev", "mikiai · Open WebUI"."""
+        pc = e.get("host") or client_host(e.get("ip") or "") or e.get("ip") or ""
+        prog = e.get("client") or ""
+        return " · ".join(x for x in (pc, prog) if x) or "unbekannt"
+
     def _stats_add(self, e: dict, pp_ms: float, tg_ms: float) -> None:
         """One request into the lasting statistics (caller holds the lock)."""
         st = self.stats
@@ -10315,7 +10323,7 @@ class Router:
         who = e.get("key") or "ohne Key"
         for b in (st["total"], d.setdefault("all", {}), d.setdefault("models", {}).setdefault(e.get("model") or "?", {}),
                   d.setdefault("keys", {}).setdefault(who, {}),
-                  d.setdefault("clients", {}).setdefault(e.get("client") or "unbekannt", {}),
+                  d.setdefault("clients", {}).setdefault(self._stats_origin(e), {}),
                   st["hours"].setdefault(hour, {})):
             self._bucket_add(b, e, pp_ms, tg_ms)
         if len(st["days"]) > STATS_DAYS:

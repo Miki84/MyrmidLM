@@ -2530,7 +2530,7 @@ function stRender() {
       rows.length ? rows.map(([k, v]) => `<tr><td class="mname" title="${esc(k)}">${esc(k)}</td><td class="num">${nf(v.n || 0, 0)}${v.errors ? ` <span class="bad-text">(${nf(v.errors, 0)})</span>` : ""}</td><td class="num">${stTok(v.prompt)}</td><td class="num">${stTok(v.output)}<span class="st-share" style="width:${Math.round(40 * (v.output || 0) / tot)}px"></span></td><td class="num">${stWrite(v) ? nf(stWrite(v), 1) + " t/s" : "–"}</td></tr>`).join("")
       : '<tr><td colspan="5" class="muted">keine Anfragen in diesem Zeitraum</td></tr>'}</tbody></table></div></div>`;
   };
-  $("st-tables").innerHTML = table("Modelle", R.models, "Modell") + table("Zugänge", R.keys, "Key") + table("Clients", R.clients, "Client");
+  $("st-tables").innerHTML = table("Modelle", R.models, "Modell") + table("Zugänge", R.keys, "Key") + table("Herkunft", R.clients, "Rechner · Programm");
 }
 $("st-pick").addEventListener("click", (ev) => { const b = ev.target.closest("[data-st]"); if (b) { stState.range = b.dataset.st; stRender(); } });
 $("st-series").addEventListener("click", (ev) => { const b = ev.target.closest("[data-ser]"); if (b) { stState.series = b.dataset.ser; stRender(); } });
