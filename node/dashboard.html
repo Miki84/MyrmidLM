@@ -450,6 +450,8 @@
 .strata-set summary { cursor: pointer; font-size: .9rem; }
 .strata-set .kv { align-items: flex-end; gap: 10px; flex-wrap: wrap; }
 .nv-err { border-color: color-mix(in srgb, var(--bad) 55%, var(--line)); background: color-mix(in srgb, var(--bad) 10%, transparent); }
+.roles-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 8px 14px; margin: 8px 0; }
+.roles-grid label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
 .ext-prog .progress { margin: 6px 0 4px; }
 .progress.indet i { width: 30%; animation: indet 1.6s ease-in-out infinite; }
 @keyframes indet { 0% { margin-left: -30%; } 100% { margin-left: 100%; } }
@@ -1810,10 +1812,25 @@ function renderHosts(s) {
         <div class="kv"><label>Kontext<input name="strata_ctx" inputmode="numeric" value="${esc(String(sCtx))}" placeholder="z. B. 131072"></label>
         ${xe.kv ? `<label>KV-Cache<select name="strata_kv">${[["int8", "int8 (Standard)"], ["q4_0", "q4_0 (½ Speicher)"], ["k8v4", "k8v4 (K 8 Bit, V 4 Bit)"], ["fp16", "fp16 (voll, doppelter Speicher)"]].map(([v, t]) => `<option value="${v}"${v === sKv ? " selected" : ""}>${t}</option>`).join("")}</select></label>` : ""}
         <button class="btn small" type="button" data-hstrata-reconf="${esc(sCfgName)}" data-engine="${engine}">Übernehmen</button></div></details>` : "";
+    // Main, Helper, Off per card (Strata and PolyStrata): saved in the configuration, Strata restarts with them
+    const sRoles = ((xe || {}).config_roles || {})[sCfgName] || null;
+    const roleOf = (i) => {
+      const edited = e["role_" + i];
+      if (edited) return edited;
+      if (sRoles) return sRoles[String(i)] || "off";
+      const cfg = String(sDefault || "").split(",").filter((v) => v !== "");
+      if (!cfg.length) return nvGpus.length && i === nvGpus[nvGpus.length - 1].index ? "main" : "helper";
+      return !cfg.includes(String(i)) ? "off" : String(i) === cfg[cfg.length - 1] ? "main" : "helper";
+    };
+    const strataRoles = xe && sCfgName && (engine === "strata" || engine === "polystrata") && !strataFixed && nvGpus.length > 1
+      ? `<details class="wide strata-set roles-set"${hostOpen[x.id + ":roles"] || Object.keys(e).some((k) => k.startsWith("role_")) ? " open" : ""}><summary>Rollen der Karten <span class="note">${sRoles ? "festgelegt, " + nvGpus.filter((g) => roleOf(g.index) === "main").map((g) => "Main GPU " + g.index).join("") : "nach der Konfiguration"}</span></summary>
+        <div class="note"><b>Main</b> (genau eine Karte) rechnet bei jedem Token mit: Ausgabekopf, MTP-Schicht und die Prüfung ihrer Vorschläge; sie ist am stärksten belastet. <b>Helper</b> hält einen Teil der Schichten und des Expert-Caches. <b>Off</b> nutzt ${esc(M.label)} nicht. Eine Karte, die zu warm wird, eher als Helper (oder ihr ein Power-Limit geben). „Übernehmen“ speichert die Rollen in ${esc(sCfgName)} und startet ${esc(M.label)} neu (ohne Neueinrichtung).</div>
+        <div class="roles-grid">${nvGpus.map((g) => `<label>GPU ${g.index}: ${esc(g.name)} <span class="note">${((g.mem_total_mb || 0) / 1024).toFixed(0)} GB${g.temp_c != null ? ` · ${nf(g.temp_c, 0)} °C` : ""}</span><select name="role_${g.index}" data-role-gpu="${g.index}">${[["main", "Main"], ["helper", "Helper"], ["off", "Off"]].map(([v, t]) => `<option value="${v}"${roleOf(g.index) === v ? " selected" : ""}>${t}</option>`).join("")}</select></label>`).join("")}</div>
+        <div class="kv"><button class="btn small" type="button" data-hstrata-roles="${esc(sCfgName)}" data-engine="${engine}">Übernehmen</button>${sRoles ? `<button class="btn quiet small" type="button" data-hstrata-roles-auto="${esc(sCfgName)}" data-engine="${engine}" title="Die Rollen aus der Konfiguration entfernen: ${esc(M.label)} nutzt wieder alle diese Karten in Nummernfolge, die letzte als Main">Rollen entfernen</button>` : ""}</div></details>` : "";
     const installing = Object.keys(EXT_META).filter((k) => !x[k] && (x[k + "_install"] || {}).running);
     const extProg = installing.map((k) => extProgress(x[k + "_install"].progress || { last: x[k + "_install"].last },
         `${EXT_META[k].label} wird installiert`, `Mit Download des Modells (${EXT_META[k].size}) kann das eine Weile dauern. Protokolle: /var/log/myrmid/${k}-install.log und ${k}-update.log`, x.id + ":ilog:" + k)).join("")
-      + (x.ext_progress ? extProgress(x.ext_progress, `${x.ext_progress.label}: ${{ update: "Update", "add-model": "neues Modell", reconfigure: "neu einrichten" }[x.ext_progress.action] || x.ext_progress.action}`,
+      + (x.ext_progress ? extProgress(x.ext_progress, `${x.ext_progress.label}: ${{ update: "Update", "add-model": "neues Modell", reconfigure: "neu einrichten", roles: "Rollen setzen" }[x.ext_progress.action] || x.ext_progress.action}`,
         `Protokoll: /var/log/myrmid/${x.ext_progress.engine}-update.log`, x.id + ":jlog") : "");
     const strataInstallRow = Object.keys(EXT_META).map((k) => {
       const si = !x[k] && x[k + "_install"], m = EXT_META[k];
@@ -1963,7 +1980,7 @@ function renderHosts(s) {
       <form>
         ${exts.length ? `<label title="llama.cpp: MyrmidLM plant und startet llama-server. Strata, Maya: die auf diesem PC installierte Engine mit ihrer eigenen Konfiguration (je PC läuft nur eine davon).">Engine<select name="engine">${[["llama", "llama.cpp"], ...exts.map((k) => [k, EXT_META[k].label])].map(([v, t]) => `<option value="${v}"${v === engine ? " selected" : ""}>${t}</option>`).join("")}</select></label>` : ""}
         ${xe
-          ? `<label class="wide">${M.label}-Konfiguration<select name="model">${(xe.configs || []).map((c) => `<option value="${esc(c)}"${c === sCfgName ? " selected" : ""}>${esc(c.replace(new RegExp(`^${engine}-|\\.json$`, "g"), ""))}</option>`).join("") || `<option value="">keine ${engine}-*.json gefunden</option>`}</select></label>` + strataGpuRow + strataOldWarn + gpuRoleNote + strataSettings
+          ? `<label class="wide">${M.label}-Konfiguration<select name="model">${(xe.configs || []).map((c) => `<option value="${esc(c)}"${c === sCfgName ? " selected" : ""}>${esc(c.replace(new RegExp(`^${engine}-|\\.json$`, "g"), ""))}</option>`).join("") || `<option value="">keine ${engine}-*.json gefunden</option>`}</select></label>` + strataGpuRow + strataOldWarn + gpuRoleNote + strataSettings + strataRoles
           : `<label class="wide">Modell (Katalogname, user/repo:QUANT oder Datei auf dem Host)<input name="model" list="model-list" value="${val("model")}" placeholder="z. B. qwen3-14b" required></label>`}
         <label>Name für Clients<input name="name" value="${val("name")}" placeholder="leer: Dateiname"></label>
         <label>Rolle<select name="role">${["big", "fast", "extra"].map((r) => `<option value="${r}"${r === role ? " selected" : ""}>${ROLE_TEXT[r]}</option>`).join("")}</select></label>
@@ -2019,8 +2036,9 @@ $("hosts").addEventListener("toggle", (ev) => {
   if (ev.target.matches("details.ext-log")) hostOpen[ev.target.dataset.openKey] = ev.target.open;
   if (ev.target.matches("details.strata-inst[data-ext]")) hostOpen[id + ":si:" + ev.target.dataset.ext] = ev.target.open;
   if (ev.target.matches("details.strata-inst[data-am]")) hostOpen[id + ":am:" + ev.target.dataset.am] = ev.target.open;
-  if (ev.target.matches("details.strata-set")) hostOpen[id + ":ss"] = ev.target.open;
+  if (ev.target.matches("details.strata-set:not(.roles-set)")) hostOpen[id + ":ss"] = ev.target.open;
   if (ev.target.matches("details.power-set")) hostOpen[id + ":pw"] = ev.target.open;
+  if (ev.target.matches("details.roles-set")) hostOpen[id + ":roles"] = ev.target.open;
 }, true);
 $("hosts").addEventListener("click", (ev) => {
   const card = ev.target.closest(".host"); if (!card) return;
@@ -2057,6 +2075,22 @@ $("hosts").addEventListener("click", (ev) => {
     ev.target.disabled = true;
     const gpus = [...card.querySelectorAll('input[name="strata_gpu"]:checked')].map((c) => c.value).join(",");
     hostAction({ host: id, strata: "reconfigure", engine: eng, config: ev.target.dataset.hstrataReconf, context: ctx.replace(/[.\s]/g, ""), kv, gpus });
+    return;
+  }
+  if (ev.target.matches("[data-hstrata-roles], [data-hstrata-roles-auto]")) {
+    const id = card.dataset.id, eng = ev.target.dataset.engine || "strata", lb = EXT_META[eng].label;
+    const auto = ev.target.matches("[data-hstrata-roles-auto]");
+    const cfg = ev.target.dataset.hstrataRoles || ev.target.dataset.hstrataRolesAuto;
+    const roles = {};
+    if (!auto) {
+      card.querySelectorAll("select[data-role-gpu]").forEach((sel) => { roles[sel.dataset.roleGpu] = sel.value; });
+      const mains = Object.values(roles).filter((v) => v === "main").length;
+      if (mains !== 1) { alert(`Genau eine Karte muss Main sein (jetzt ${mains}).`); return; }
+    }
+    if (!confirm(`${lb}: ${auto ? "Rollen entfernen" : "Rollen " + Object.entries(roles).map(([g, r]) => `GPU ${g} ${r}`).join(", ")}?\n\n${lb} startet dafür neu; das Modell ist eine Minute oder zwei nicht erreichbar.`)) return;
+    if (hostEdits[id]) Object.keys(hostEdits[id]).filter((k) => k.startsWith("role_")).forEach((k) => delete hostEdits[id][k]);
+    ev.target.disabled = true;
+    hostAction({ host: id, strata: "roles", engine: eng, config: cfg, roles });
     return;
   }
   if (ev.target.matches("[data-hstrata]")) {

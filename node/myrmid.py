@@ -6411,6 +6411,7 @@ def _strata_write_info(conf: dict, result: Optional[dict] = None, x: Optional["E
             "running": running,
             "config_gpus": _strata_config_gpus(d) if d else {},
             "config_settings": _strata_config_settings(d) if d else {}, "catalog": cat,
+            "config_roles": _strata_config_roles(d) if d else {},
             "result": result if result is not None else old.get("result"), "at": time.time()}
     if not conf:
         info["error"] = f"{_cx(x).label} ist auf diesem PC nicht eingerichtet: sudo myrmid {_cx(x).key} setup"
@@ -6654,6 +6655,19 @@ def _maya_model_id(conf: dict, d: Path, cfg: str) -> str:
     return got
 
 
+def _strata_config_roles(d: Path) -> dict:
+    """{config: {"0": "main", "1": "helper", ...}} where the configuration names roles (Strata's app or the dashboard)."""
+    out = {}
+    for name in _strata_configs(d):
+        try:
+            r = json.loads((_strata_work(d) / name).read_text()).get("gpu_roles")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if isinstance(r, dict) and r:
+            out[name] = {str(k): str(v) for k, v in r.items()}
+    return out
+
+
 def _strata_config_gpus(d: Path) -> dict:
     """{config: its cards as text ("1", "0,2")}: what Strata uses when the dashboard names none."""
     out = {}
@@ -6784,6 +6798,40 @@ def strata_apply_request(x: Optional["Ext"] = None) -> None:
                 cmd = ["sh", "./update.sh"] if (d / "update.sh").is_file() else ["sh", "./setup.sh", "--update"]
                 _strata_run_job(conf, d, cmd, "Update", x=x)
             res["version"] = _strata_version(d)
+        elif act == "roles":
+            # Main, Helper, Off per card, as Strata's app saves them ("gpu_roles"); "gpu" in the order Strata
+            # wants (Helpers, then Main; Off left out) and "as_given", so it takes the roles as they are.
+            # Empty roles: back to Strata's own recommendation at the next start.
+            cfg = str(req.get("config") or "")
+            path = _strata_work(d) / cfg
+            if x.kind != "strata" or not x.cfg_re.match(cfg) or not path.is_file():
+                raise UpdateError(f"{x.label}-Konfiguration {cfg or '?'} gibt es nicht")
+            roles = {str(k): str(v) for k, v in (req.get("roles") or {}).items()}
+            if roles:
+                if not all(k.isdigit() and v in ("main", "helper", "off") for k, v in roles.items()):
+                    raise UpdateError("ungültige Rollen")
+                if list(roles.values()).count("main") != 1:
+                    raise UpdateError("genau eine Karte muss Main sein")
+            st = path.stat()
+            data = json.loads(path.read_text())
+            if roles:
+                data["gpu_roles"] = dict(sorted(roles.items(), key=lambda kv: int(kv[0])))
+                helpers = sorted(int(k) for k, v in roles.items() if v == "helper")
+                data["gpu"] = helpers + [int(k) for k, v in roles.items() if v == "main"]
+                data["gpu_order"] = "as_given"
+            else:
+                old = data.get("gpu_roles") if isinstance(data.get("gpu_roles"), dict) else {}
+                if old:  # every card the roles named again (an Off one too), in number order: the last is Main
+                    data["gpu"] = sorted(int(k) for k in old if str(k).isdigit())
+                for k in ("gpu_roles", "gpu_order"):
+                    data.pop(k, None)
+            tmp = path.with_suffix(".roles.tmp")
+            tmp.write_text(json.dumps(data, indent=2) + "\n")
+            os.chown(tmp, st.st_uid, st.st_gid)
+            os.chmod(tmp, st.st_mode & 0o777)
+            os.replace(tmp, path)
+            log(f"{x.label}: roles of {cfg}: " + (", ".join(f"GPU {k} {v}" for k, v in data["gpu_roles"].items())
+                                                  if roles else "Strata's recommendation"))
         elif act in ("reconfigure", "add-model"):
             # reconfigure: context (and Strata's KV cache) live in the configuration: setup writes it anew.
             # add-model: setup sets up another model (downloads it) as one more configuration beside the others.
@@ -7658,6 +7706,7 @@ class HostAgent:
                         pass
                 st[x.key] = {"configs": info.get("configs") or [], "version": info.get("version") or "",
                              "config_gpus": info.get("config_gpus") or {},
+                             "config_roles": info.get("config_roles") or {},
                              "config_settings": info.get("config_settings") or {},
                              "catalog": info.get("catalog") or {},
                              "old_gpus": nvidia_old_gpus(), "kv": x.has_kv,
@@ -7835,6 +7884,9 @@ class HostAgent:
             self.stop_server()
             gpus = a.get("strata_gpus") or ""
             own = ((strata_info(x).get("config_gpus") or {}).get(a.get("model") or "") or "")
+            roles = (strata_info(x).get("config_roles") or {}).get(a.get("model") or "") or {}
+            if gpus and roles and set(gpus.split(",")) <= set(roles):
+                gpus = ""  # roles set for this configuration (dashboard or Strata's app): they decide, not --gpu
             if gpus and own and sorted(gpus.split(",")) == sorted(own.split(",")):
                 # the configuration's own cards: no --gpu, or Strata takes it for a hand edit and ignores the
                 # roles its setup gave the cards (Main, Helper; "gpu was edited by hand, gpu_roles ignored")
@@ -7953,7 +8005,7 @@ class HostAgent:
             return self.strata_install(body, x)
         if not strata_conf(x):
             return {**self.status(), "error": f"{x.label} ist auf diesem PC nicht eingerichtet: sudo myrmid {x.key} setup"}
-        if action in ("update", "reconfigure", "add-model"):
+        if action in ("update", "reconfigure", "add-model", "roles"):
             if getattr(self, "ext_job", None):
                 return {**self.status(), "error": f"{self.ext_job[0].label}: ein Auftrag läuft noch"}
             kw = {}
@@ -7967,6 +8019,14 @@ class HostAgent:
                 gpus = (self._strata_fixed() if self.slot is not None else
                         (want if STRATA_GPU_RE.match(want) else (self.assignment or {}).get("strata_gpus") or "")) or ""
                 kw = {"config": cfg, "context": ctx, "kv": kv, "gpus": gpus}
+            if action == "roles":
+                cfg = str(body.get("config") or (self.assignment or {}).get("model") or "")
+                roles = body.get("roles") if isinstance(body.get("roles"), dict) else {}
+                if x.kind != "strata" or not x.cfg_re.match(cfg):
+                    return {**self.status(), "error": f"{x.label}: Konfiguration angeben"}
+                if roles and list(roles.values()).count("main") != 1:
+                    return {**self.status(), "error": "Genau eine Karte muss Main sein."}
+                kw = {"config": cfg, "roles": {str(k): str(v) for k, v in roles.items()}}
             if action == "add-model":
                 mod, fam = str(body.get("model") or "").strip(), str(body.get("family") or "").strip()
                 if not (re.match(r"^[A-Za-z0-9_.-]{1,48}$", mod) or (x.kind == "vllm" and VLLM_HF_RE.match(mod))) \
@@ -7983,7 +8043,8 @@ class HostAgent:
                     self.state = "loading"
             self.ext_job = (x, action, strata_request(action, x, **kw))
             with self.lock:
-                self.event = (f"{x.label} wird aktualisiert …" if action == "update" else
+                self.event = (f"{x.label}: Rollen der Karten werden gesetzt, dann startet es neu …" if action == "roles"
+                              else f"{x.label} wird aktualisiert …" if action == "update" else
                               f"{x.label} richtet {kw['family'] + ' ' if kw.get('family') else ''}{kw['model']} ein "
                               f"(lädt das Modell, das dauert; Protokoll {x.update_log}) …" if action == "add-model" else
                               f"{x.label} wird neu eingerichtet (Kontext {kw['context']:,}"
@@ -8005,7 +8066,8 @@ class HostAgent:
             if r.get("ok"):
                 self.event = (f"{x.label} aktualisiert" + (f" ({r.get('version')})" if r.get("version") else "") + "."
                               if upd else "Neues Modell eingerichtet: in der Konfigurationsauswahl wählen und laden."
-                              if job == "add-model" else f"{x.label} neu eingerichtet.")
+                              if job == "add-model" else f"{x.label}: Rollen gesetzt." if job == "roles"
+                              else f"{x.label} neu eingerichtet.")
             else:
                 self.event = (f"{x.label}-{'Update' if upd else 'Einrichtung'} fehlgeschlagen: "
                               f"{r.get('error') or 'keine Antwort'}")
@@ -12131,7 +12193,7 @@ class HostManager:
             try:
                 res = self._call(self.hosts[hid], "/strata",
                                  {"action": str(body["strata"]),
-                                  **{k: body[k] for k in ("config", "context", "kv", "user", "model", "gpus", "engine", "family")
+                                  **{k: body[k] for k in ("config", "context", "kv", "user", "model", "gpus", "engine", "family", "roles")
                                      if k in body}},
                                  timeout=10)
             except Exception as e:  # noqa: BLE001
