@@ -11318,11 +11318,17 @@ class Router:
                     allowed = {m.lower() for m in ((router.keys.get(kid) or {}).get("limits") or {}).get("models") or []}
                     if allowed:  # a key with a model list sees only those
                         data = [d for d in data if d["id"].lower() in allowed]
+                    if self._external():  # own API keys: no PC names or engine models of the cluster
+                        data = [{k: v for k, v in d.items() if k != "meta"} for d in data]
                     return self._json(200, {"object": "list", "data": data})
                 if path == "/health":
                     ok = any(b.healthy for b in router.backends)
                     return self._json(200 if ok else 503, {"status": "ok" if ok else "loading"})
                 self._forward(router.big, "GET", None, "")
+
+            def _external(self) -> bool:
+                """A request with one of the own API keys (Zugänge): it sees models, not the cluster behind them."""
+                return (getattr(self, "key_id", "") or "") not in ("", "admin")
 
             def do_POST(self):
                 if self._is_comfy():
@@ -11517,19 +11523,21 @@ class Router:
                                 resp, pre = conn.getresponse(), b""
                     except OSError as e:
                         status = 502
-                        return self._json(502, {"error": {"message": f"{backend.where} ({backend.label}) "
-                                                                     f"unreachable: {e}"}})
+                        return self._json(502, {"error": {"message": "the model's server is unreachable"
+                                                          if self._external() else
+                                                          f"{backend.where} ({backend.label}) unreachable: {e}"}})
                     status = resp.status
                     try:
                         self.send_response(resp.status)
                         self.send_header("Content-Type", resp.getheader("Content-Type", "application/json"))
-                        self.send_header("X-Myrmid-Route", backend.name)
-                        self.send_header("X-Myrmid-Backend", f"{backend.group or backend.label}@{backend.where}"
-                                         .encode("ascii", "replace").decode())
-                        self.send_header("X-Myrmid-Backend-Utf8",
-                                         urllib.parse.quote(f"{backend.group or backend.label}@{backend.where}"))
-                        self.send_header("X-Myrmid-Reason", reason.encode("ascii", "replace").decode())
-                        self.send_header("X-Myrmid-Reason-Utf8", urllib.parse.quote(reason))
+                        if not self._external():  # which PC answered and why: for the admin key (dashboard, tests)
+                            self.send_header("X-Myrmid-Route", backend.name)
+                            self.send_header("X-Myrmid-Backend", f"{backend.group or backend.label}@{backend.where}"
+                                             .encode("ascii", "replace").decode())
+                            self.send_header("X-Myrmid-Backend-Utf8",
+                                             urllib.parse.quote(f"{backend.group or backend.label}@{backend.where}"))
+                            self.send_header("X-Myrmid-Reason", reason.encode("ascii", "replace").decode())
+                            self.send_header("X-Myrmid-Reason-Utf8", urllib.parse.quote(reason))
                         self.send_header("Transfer-Encoding", "chunked")
                         self.end_headers()
                         if pre:
