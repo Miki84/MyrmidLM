@@ -5295,9 +5295,15 @@ def cmd_update(args) -> None:
         die(str(e))
 
 
+UPDATE_MODE_FILE = CONFIG_DIR / "update-mode.json"
+UPDATE_MODES = ("together", "rolling", "manual")
+
+
 class UpdateCoordinator:
-    """On the master: brings every PC of the cluster to a new release and
-    switches them together, when all have it built and no request runs."""
+    """On the master: brings every PC of the cluster to a new release. How it switches (dashboard):
+    together: all PCs at once, when all have it built and no request runs (the old way);
+    rolling:  one PC after the other, each when no request runs on it; the others go on answering; the master last;
+    manual:   every PC builds it, each switches only when its button in the version table is clicked."""
 
     IDLE_S = 120  # no request for this long (and as long after the start: the LAN scan must find the PCs first)
     WAIT_SWITCH_S = 240  # for each PC to come back on the new release
@@ -5313,6 +5319,34 @@ class UpdateCoordinator:
         self.busy = False
         self.asked: dict[tuple, float] = {}  # (ctl, action, version) -> when
         self.started = time.time()
+        self.mode = self._load_mode()
+        self.switching = ""  # rolling/manual: the PC being switched now (name)
+
+    @staticmethod
+    def _load_mode() -> str:
+        try:
+            m = json.loads(UPDATE_MODE_FILE.read_text()).get("mode")
+            return m if m in UPDATE_MODES else "together"
+        except (OSError, ValueError, AttributeError):
+            return "together"
+
+    def _save_mode(self, mode: str) -> None:
+        self.mode = mode
+        try:
+            UPDATE_MODE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            UPDATE_MODE_FILE.write_text(json.dumps({"mode": mode}) + "\n")
+        except OSError as e:
+            log(f"Update: mode not saved ({e})")
+
+    def _node_busy(self, n: dict) -> bool:
+        """A request runs on this PC now (a host: on its models; a PC worker in the plan: on the cluster's model)."""
+        ip = n["ctl"].rsplit(":", 1)[0]
+        r = self.router
+        with r.lock:
+            if n["kind"] == "host":
+                return any(b.inflight and (b.source == n.get("id") or urllib.parse.urlsplit(b.base).hostname == ip)
+                           for b in r.backends)
+            return n.get("in_plan", False) and any(b.inflight for b in r.backends if b.source == "local")
 
     # The PCs ----------------------------------------------------------------
 
@@ -5417,7 +5451,11 @@ class UpdateCoordinator:
             for n in nodes:
                 if n["release"] == mine or not n["can_update"] or not n["keyed"] or mine in n["bad_all"]:
                     continue  # (a release that failed on a PC is not pushed onto it again)
-                if n["prepared"] == mine and (self._idle() or not n["in_plan"]):
+                if n["prepared"] == mine and self.mode == "manual":
+                    continue  # built; switched only when its button is clicked
+                if n["prepared"] == mine and self.mode == "rolling" and self._node_busy(n):
+                    continue  # its turn when it is quiet
+                if n["prepared"] == mine and (self._idle() or not n["in_plan"] or self.mode == "rolling"):
                     self._ask(n, "activate", mine, every_s=600)
                 elif n["prepared"] != mine and n["phase"] != "building" and VERSION_RE.match(mine):
                     self._ask(n, "prepare", mine)
@@ -5429,6 +5467,23 @@ class UpdateCoordinator:
                 self._ask(n, "prepare", target)
         waiting = [n["name"] for n in nodes if n["release"] != target and n["prepared"] != target and n["keyed"]]
         rpc_change = st.get("latest") == target and st.get("latest_rpc") not in (None, RPC_VERSION)
+        if not force and self.mode == "manual":
+            ready = [n["name"] for n in nodes if n["release"] != target and n["prepared"] == target]
+            self.status = (f"{target} ist gebaut{' auf ' + ', '.join(ready) if ready else ''}. Einzeln umstellen: "
+                           "in der Tabelle beim jeweiligen PC auf Umstellen klicken (den Master zuletzt).")
+            if waiting:
+                self.status += f" Noch nicht gebaut: {', '.join(waiting)}."
+            return
+        if self.mode == "rolling":  # also on "Jetzt umstellen": then it starts at once, without auto
+            if not force and not st.get("auto"):
+                self.status = f"{target} ist gebaut. Automatisch umstellen ist aus: im Dashboard auf Jetzt umstellen klicken."
+                return
+            if rpc_change and self._phones_in_plan():
+                self.status = (f"{target} bringt ein neues RPC-Protokoll ({st.get('latest_rpc')}): die Handys im Plan "
+                               "brauchen erst die neue App. Danach hier auf Jetzt umstellen klicken.")
+                return
+            self._roll(target, nodes)
+            return
         if not force:
             if not st.get("auto"):
                 self.status = f"{target} ist gebaut. Automatisch umstellen ist aus: im Dashboard auf Jetzt umstellen klicken."
@@ -5485,6 +5540,68 @@ class UpdateCoordinator:
         finally:
             self.busy = False
 
+    def _roll(self, target: str, nodes: list[dict]) -> None:
+        """Rolling: the next PC that has the release built and runs no request; when all are on it, the master."""
+        import threading
+
+        todo = [n for n in nodes if n["keyed"] and n["can_update"] and n["release"] != target
+                and target not in n["bad_all"]]
+        ready = [n for n in todo if n["prepared"] == target]
+        building = [n["name"] for n in todo if n["prepared"] != target]
+        quiet = [n for n in ready if not self._node_busy(n)]
+        quiet.sort(key=lambda n: (n["kind"] != "host", n["name"]))  # hosts first, then PC workers
+        if quiet:
+            self.busy = True
+            threading.Thread(target=self.switch_one, args=(target, quiet[0]), daemon=True).start()
+            return
+        if ready:
+            self.status = (f"{target}: nacheinander, wartet auf einen ruhigen Moment bei "
+                           f"{', '.join(n['name'] for n in ready)}.")
+            return
+        if building:
+            self.status = f"{target}: nacheinander; noch nicht gebaut auf {', '.join(building)}."
+            return
+        if not self._idle():  # every PC is on it: now the master (its server restarts: the router pauses briefly)
+            self.status = f"{target}: alle PCs umgestellt; der Master folgt, sobald {self.IDLE_S // 60} Minuten lang keine Anfrage läuft."
+            return
+        self.busy = True
+        threading.Thread(target=self.switch_one, args=(target, None), daemon=True).start()
+
+    def switch_one(self, target: str, n: Optional[dict]) -> None:
+        """One PC onto the release (n None: the master itself)."""
+        try:
+            if n is None:
+                self.switching = "Master"
+                self.sup.event(f"update: master {target}", f"Der Master wird auf {target} umgestellt.")
+                res = request_update({"action": "activate", "version": target})
+                self.status = (f"{target}: jetzt der Master (der Server startet neu) ..." if res.get("ok")
+                               else f"Der Master kann sich nicht umstellen: {res.get('error')}")
+                return
+            self.switching = n["name"]
+            self.status = f"{target}: {n['name']} wird umgestellt (die anderen antworten weiter) ..."
+            self.sup.event(f"update: {n['name']} {target}", f"{n['name']} wird auf {target} umgestellt.")
+            res = self._post(n["ctl"], {"action": "activate", "version": target})
+            if not res.get("ok"):
+                self.status = f"{n['name']}: {res.get('error')}"
+                return
+            end = time.time() + self.WAIT_SWITCH_S
+            while time.time() < end:
+                time.sleep(5)
+                try:
+                    up = (self._get(n["ctl"], timeout=2).get("update") or {})
+                except (OSError, ValueError):
+                    continue  # restarting
+                if up.get("release") == target:
+                    self.status = f"{n['name']} läuft jetzt mit {target}."
+                    return
+                if up.get("phase") == "failed":
+                    self.status = f"{n['name']}: Umstellen fehlgeschlagen ({up.get('error')}); bleibt auf seiner Version."
+                    return
+            self.status = f"{n['name']} hat sich nach dem Umstellen noch nicht zurückgemeldet."
+        finally:
+            self.switching = ""
+            self.busy = False
+
     # Dashboard --------------------------------------------------------------
 
     def info(self) -> dict:
@@ -5497,6 +5614,7 @@ class UpdateCoordinator:
                 "phase": st.get("phase") or "", "error": st.get("error") or "", "auto": bool(st.get("auto")),
                 "checked": st.get("checked"), "channel": st.get("channel") or "stable",
                 "previous": st.get("previous"), "status": self.status, "busy": self.busy,
+                "mode": self.mode, "switching": self.switching,
                 "phones_in_plan": self._phones_in_plan(), "nodes": nodes,
                 "can_update": UPDATE_HELPER.exists() and os.access(RUN_DIR, os.W_OK)}
 
@@ -5523,6 +5641,37 @@ class UpdateCoordinator:
             res = {"ok": True}
         elif action == "auto":
             res = request_update({"action": "auto", "value": bool(body.get("value"))})
+        elif action == "mode":
+            mode = str(body.get("value") or "")
+            if mode not in UPDATE_MODES:
+                return {"ok": False, "error": "unbekannte Art", **self.info()}
+            self._save_mode(mode)
+            self.status = ""
+            res = {"ok": True}
+        elif action == "node":  # one PC (or the master) onto the release, now
+            target, _ = self.target()
+            ctl = str(body.get("ctl") or "")
+            if self.busy:
+                return {"ok": False, "error": "ein Umstellen läuft gerade", **self.info()}
+            if ctl == "master":
+                # the master serves the PCs behind it: any release they have is fine for it, but warn on order
+                if not target:
+                    return {"ok": False, "error": "für den Master ist keine neue Version gebaut", **self.info()}
+                n = None
+            else:
+                n = next((x for x in self.poll() if x["ctl"] == ctl), None)
+                if not n:
+                    return {"ok": False, "error": "diesen PC sieht der Master gerade nicht", **self.info()}
+                want = target or own_version()
+                if n["prepared"] != want or n["release"] == want:
+                    return {"ok": False, "error": f"{n['name']}: {want} ist dort nicht gebaut (oder läuft schon)",
+                            **self.info()}
+                target = want
+            import threading
+
+            self.busy = True
+            threading.Thread(target=self.switch_one, args=(target, n), daemon=True).start()
+            res = {"ok": True}
         else:
             res = {"ok": False, "error": "unknown action"}
         return {**res, **self.info()}

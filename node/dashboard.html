@@ -452,6 +452,7 @@
 .nv-err { border-color: color-mix(in srgb, var(--bad) 55%, var(--line)); background: color-mix(in srgb, var(--bad) 10%, transparent); }
 .roles-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 8px 14px; margin: 8px 0; }
 .roles-grid label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+.up-mode { display: flex; align-items: center; gap: 8px; font-size: 13px; flex-wrap: wrap; }
 .ext-prog .progress { margin: 6px 0 4px; }
 .progress.indet i { width: 30%; animation: indet 1.6s ease-in-out infinite; }
 @keyframes indet { 0% { margin-left: -30%; } 100% { margin-left: 100%; } }
@@ -705,6 +706,10 @@ table.req tr.bg-task td { opacity: .72; }
         <button class="switch" id="up-switch" role="switch" aria-checked="false" aria-labelledby="up-switch-label" type="button"></button>
         <span id="up-switch-label">Automatisch aktualisieren</span>
       </div>
+      <label class="up-mode">Umstellen<select id="up-mode">
+        <option value="together">alle PCs zusammen</option>
+        <option value="rolling">nacheinander (die anderen antworten weiter)</option>
+        <option value="manual">einzeln von Hand</option></select></label>
       <p class="muted" id="up-explain" style="margin:0"></p>
       <div class="up-buttons">
         <button class="btn" id="up-check" type="button">Jetzt prüfen</button>
@@ -714,7 +719,7 @@ table.req tr.bg-task td { opacity: .72; }
     </div>
     <div>
       <p class="reb-state" id="up-state"></p>
-      <table class="lan"><thead><tr><th>Rechner</th><th>Version</th><th>Gebaut</th><th>Zustand</th></tr></thead><tbody id="up-nodes"></tbody></table>
+      <table class="lan"><thead><tr><th>Rechner</th><th>Version</th><th>Gebaut</th><th>Zustand</th><th></th></tr></thead><tbody id="up-nodes"></tbody></table>
     </div>
   </section>
 
@@ -2402,9 +2407,17 @@ function renderUpdate(s) {
   const sw = $("up-switch");
   sw.disabled = !u.can_update;
   if (!sw.dataset.busy) sw.setAttribute("aria-checked", String(!!u.auto));
-  $("up-explain").textContent = u.auto
-    ? "Jede Nacht sucht jeder PC nach einer neuen Version und baut sie neben der laufenden. Haben alle sie gebaut, stellt der Master den ganzen Cluster zusammen um, sobald zwei Minuten lang keine Anfrage läuft. Kommt ein Dienst danach nicht hoch, geht der PC von selbst zurück."
-    : "Aus: Neue Versionen werden gebaut, umgestellt wird erst, wenn du auf Jetzt umstellen klickst.";
+  const mode = u.mode || "together";
+  if (document.activeElement !== $("up-mode")) $("up-mode").value = mode;
+  $("up-mode").disabled = !u.can_update;
+  const build = "Jede Nacht sucht jeder PC nach einer neuen Version und baut sie neben der laufenden (das Modell läuft weiter).";
+  $("up-explain").textContent = mode === "manual"
+    ? `${build} Umgestellt wird nur, wenn du in der Tabelle beim jeweiligen PC auf „Umstellen“ klickst; der PC startet seine Dienste neu, die anderen antworten weiter. Den Master am besten zuletzt.`
+    : mode === "rolling"
+      ? (u.auto ? `${build} Dann stellt der Master einen PC nach dem anderen um, jeden in einem Moment, in dem auf ihm keine Anfrage läuft; die anderen antworten weiter. Zuletzt sich selbst, wenn zwei Minuten lang Ruhe ist. Kommt ein Dienst nicht hoch, geht der PC von selbst zurück.`
+        : `${build} Automatisch umstellen ist aus: „Jetzt umstellen“ startet den Durchgang PC für PC, oder einzeln in der Tabelle.`)
+      : (u.auto ? `${build} Haben alle sie gebaut, stellt der Master den ganzen Cluster zusammen um, sobald zwei Minuten lang keine Anfrage läuft. Kommt ein Dienst danach nicht hoch, geht der PC von selbst zurück.`
+        : "Aus: Neue Versionen werden gebaut, umgestellt wird erst, wenn du auf Jetzt umstellen klickst.");
   const checked = u.checked ? new Date(u.checked * 1000).toLocaleString("de-DE", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : null;
   let state = u.status || "";
   if (!state) {
@@ -2419,14 +2432,34 @@ function renderUpdate(s) {
   $("up-check").disabled = !u.can_update || u.phase === "building" || u.busy;
   $("up-now").hidden = !u.target;
   $("up-now").disabled = !!u.busy;
-  $("up-now").textContent = u.target ? `Jetzt auf ${u.target} umstellen` : "Jetzt umstellen";
+  $("up-now").textContent = u.target ? (mode === "rolling" ? `Jetzt nacheinander auf ${u.target} umstellen` : mode === "manual" ? `Alle zusammen auf ${u.target} umstellen` : `Jetzt auf ${u.target} umstellen`) : "Jetzt umstellen";
   $("up-back").hidden = !u.previous || !!u.target;
   $("up-back").disabled = !!u.busy;
-  const row = (name, rel, prep, phase, err, note) => `<tr><td>${esc(name)}</td><td class="num">${esc(rel || "?")}</td><td class="num">${esc(prep || "–")}</td><td>${esc(err ? "Fehler: " + err : (phaseText[phase] ?? phase) || note || "")}</td></tr>`;
-  $("up-nodes").innerHTML = row(`${s.master.host} (Master)`, u.release, u.prepared, u.phase, u.phase === "failed" ? u.error : "", "")
+  // a PC can be switched alone when the release it should go to (the new one, or the master's) is built there
+  const want = u.target || u.release;
+  const btn = (ctl, name) => `<button class="btn small" type="button" data-up-node="${esc(ctl)}" data-up-name="${esc(name)}"${u.busy ? " disabled" : ""}>Umstellen</button>`;
+  const row = (name, rel, prep, phase, err, note, action) => `<tr><td>${esc(name)}</td><td class="num">${esc(rel || "?")}</td><td class="num">${esc(prep || "–")}</td><td>${esc(u.switching && name.startsWith(u.switching) ? "wird umgestellt …" : err ? "Fehler: " + err : (phaseText[phase] ?? phase) || note || "")}</td><td>${action || ""}</td></tr>`;
+  const others = (u.nodes || []).filter((n) => n.keyed && n.can_update && n.release !== want);
+  $("up-nodes").innerHTML = row(`${s.master.host} (Master)`, u.release, u.prepared, u.phase, u.phase === "failed" ? u.error : "", "",
+      u.target ? btn("master", `${s.master.host} (Master)`) : "")
     + (u.nodes || []).map((n) => row(n.name + (n.kind === "host" ? " (Host)" : ""), n.release, n.prepared, n.phase,
-        n.phase === "failed" ? n.error : "", !n.keyed ? "ohne Cluster-Key: stellt sich selbst um" : !n.can_update ? "ohne Updater (install.sh)" : "")).join("");
+        n.phase === "failed" ? n.error : "", !n.keyed ? "ohne Cluster-Key: stellt sich selbst um" : !n.can_update ? "ohne Updater (install.sh)" : "",
+        n.keyed && n.can_update && n.release !== want && n.prepared === want ? btn(n.ctl, n.name) : "")).join("");
+  $("up-nodes").dataset.others = String(others.length);
 }
+
+$("up-mode").addEventListener("change", (ev) => setUpdate({ action: "mode", value: ev.target.value }));
+$("up-nodes").addEventListener("click", (ev) => {
+  const b = ev.target.closest("[data-up-node]");
+  if (!b) return;
+  const u = (last && last.update) || {}, master = b.dataset.upNode === "master";
+  const left = Number($("up-nodes").dataset.others || 0);
+  const txt = master
+    ? `Den Master auf ${u.target} umstellen?\n\nSein Server startet neu: der Router nimmt für eine Minute oder zwei keine Anfragen an.${left ? `\n\nAchtung: ${left} PC(s) sind noch nicht umgestellt. Besser den Master zuletzt.` : ""}`
+    : `${b.dataset.upName} auf ${u.target || u.release} umstellen?\n\nDer PC startet seine Dienste neu; seine Modelle sind dabei ein paar Minuten weg, die anderen PCs antworten weiter.`;
+  b.disabled = true;
+  setUpdate({ action: "node", ctl: b.dataset.upNode }, txt);
+});
 
 async function setUpdate(body, confirmText) {
   if (confirmText && !confirm(confirmText)) return;
