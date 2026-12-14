@@ -250,6 +250,8 @@
   .rc-head b { font-size: .98rem; }
   .rc-head .tag { font-size: 10.5px; color: var(--muted); border: 1px solid var(--line); border-radius: 5px; padding: 0 5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .rc-head .tag.acc { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+  .rc-head .tag.lane { font-variant-numeric: tabular-nums; }
+  .rc-head .tag.lane.narrow { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 50%, transparent); }
   .rc-head .dot { margin-left: auto; }
   .rc-head { min-width: 0; }
   .rc-head b { white-space: nowrap; flex-shrink: 0; }
@@ -1547,6 +1549,14 @@ function pcieText(g) {
   return ` <span class="muted pcie${narrow ? " temp-warm" : ""}" title="${esc(title)}">· PCIe${gen} x${nf(g.pcie_width, 0)}</span>`;
 }
 
+function laneTag(g) {
+  // Rig live: the lanes the slot gives the card (x16, x8, x4 ...); amber when fewer than the card could use
+  if (!g.pcie_width) return "";
+  const w = nf(g.pcie_width, 0), narrow = g.pcie_width_max && g.pcie_width < g.pcie_width_max;
+  const tip = `PCIe${g.pcie_gen ? " " + nf(g.pcie_gen, 0) + ".0" : ""} x${w}${narrow ? ` (die Karte kann x${nf(g.pcie_width_max, 0)})` : ""}`;
+  return `<span class="tag lane${narrow ? " narrow" : ""}" title="${esc(tip)}">x${w}</span>`;
+}
+
 function gpuBlock(g) {
   const memPct = g.mem_total_mb ? 100 * g.mem_used_mb / g.mem_total_mb : null;
   const extra = [g.temp_c != null ? tempText(g.temp_c).slice(3) : "", g.power_w != null ? `${nf(g.power_w, 0)} W` : ""].filter(Boolean).join(", ");
@@ -2832,7 +2842,7 @@ function renderRig(s) {
       const running = e.busy != null ? Math.min(e.busy, inflight || e.busy) : inflight, waiting = e.waiting || Math.max(0, inflight - running);
       const sub = st === "ready" ? (inflight || running ? `${running > 1 ? `${running} Anfragen laufen` : running ? "1 Anfrage läuft" : "wartet auf das Modell"}${waiting ? ` · ${waiting} ${waiting > 1 ? "warten" : "wartet"}` : ""}${a.parallel ? ` (${a.parallel} gleichzeitig)` : ""}` : (a.name ? `Name: ${esc(a.name)}` : "bereit")) : esc(e.error || "");
       const card = String(g.name || "").replace(/^NVIDIA\s+/i, "").replace(/^(AMD|Intel)\s+/i, "");
-      return `<div class="rcard ${cls}" title="${esc(g.name)}${pcieText(g).replace(/<[^>]+>/g, "")}"><div class="rc-head"><b>GPU ${idx}</b><span class="rc-card">${esc(card)}</span>${tags}<span class="dot ${st === "ready" ? (busy ? "busy" : "ok") : st === "error" ? "bad" : st === "idle" ? "" : "warn"}"></span></div>
+      return `<div class="rcard ${cls}" title="${esc(g.name)}${pcieText(g).replace(/<[^>]+>/g, "")}"><div class="rc-head"><b>GPU ${idx}</b><span class="rc-card">${esc(card)}</span>${laneTag(g)}${tags}<span class="dot ${st === "ready" ? (busy ? "busy" : "ok") : st === "error" ? "bad" : st === "idle" ? "" : "warn"}"></span></div>
         <div class="rc-model">${esc(model)}</div><div class="rc-sub">${sub}</div>
         <div class="rc-spark-wrap" title="Auslastung der letzten Minuten">${sparkSvg(rigHist[`${p.name}:${idx}`] || [], busy ? "var(--warn)" : "var(--good)")}</div>
         <div class="rc-stats">
@@ -2866,7 +2876,7 @@ function sideCard(p, g, idx, kind, x) {
   const bar = (pct, color) => `<i><u style="width:${Math.max(0, Math.min(100, pct || 0)).toFixed(0)}%;background:${color}"></u></i>`;
   const memPct = g.mem_total_mb ? 100 * g.mem_used_mb / g.mem_total_mb : 0;
   const card = String(g.name || "").replace(/^NVIDIA\s+/i, "").replace(/^(AMD|Intel)\s+/i, "");
-  return `<div class="rcard ${cls}" title="${esc(g.name)}${pcieText(g).replace(/<[^>]+>/g, "")}"><div class="rc-head"><b>GPU ${idx}</b><span class="rc-card">${esc(card)}</span><span class="tag acc">${kind === "image" ? "Bilder" : "Embeddings"}</span>${kind === "image" && x.engine ? `<span class="tag">${x.engine === "comfyui" ? "ComfyUI" : "sd.cpp"}</span>` : ""}<span class="dot ${st === "ready" ? (busy ? "busy" : "ok") : st === "error" ? "bad" : "warn"}"></span></div>
+  return `<div class="rcard ${cls}" title="${esc(g.name)}${pcieText(g).replace(/<[^>]+>/g, "")}"><div class="rc-head"><b>GPU ${idx}</b><span class="rc-card">${esc(card)}</span>${laneTag(g)}<span class="tag acc">${kind === "image" ? "Bilder" : "Embeddings"}</span>${kind === "image" && x.engine ? `<span class="tag">${x.engine === "comfyui" ? "ComfyUI" : "sd.cpp"}</span>` : ""}<span class="dot ${st === "ready" ? (busy ? "busy" : "ok") : st === "error" ? "bad" : "warn"}"></span></div>
     <div class="rc-model">${esc(label)}</div><div class="rc-sub">${sub}</div>
     <div class="rc-spark-wrap" title="Auslastung der letzten Minuten">${sparkSvg(rigHist[`${p.name}:${idx}`] || [], busy ? "var(--warn)" : "var(--good)")}</div>
     <div class="rc-stats">
