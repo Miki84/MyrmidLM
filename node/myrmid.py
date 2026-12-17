@@ -10258,6 +10258,15 @@ class NoVision(Exception):
     """The request has images, and the model it may go to can't read them."""
 
 
+def port_open(addr: str, port, timeout: float = 1.5) -> bool:
+    """The PC takes a TCP connection (it is on, even if its answers are slow)."""
+    try:
+        with socket.create_connection((addr, int(port)), timeout=timeout):
+            return True
+    except (OSError, ValueError):
+        return False
+
+
 def has_images(body: dict) -> bool:
     return any(_message_text(m.get("content"))[1] for m in body.get("messages") or [] if isinstance(m, dict))
 
@@ -12056,6 +12065,11 @@ class HostManager:
                     h["fails"] = h.get("fails", 0) + 1
                     if hid in self.known.machines and h["fails"] < 3 and not h.get("asleep"):
                         pass  # one slow answer (busy loading, nvidia-smi hanging) isn't sleep yet
+                    elif hid in self.known.machines and not h.get("asleep") and port_open(h["addr"], h["port"]):
+                        # it takes the connection but /status is slow (busy CPU, nvidia-smi hanging): awake, not
+                        # asleep; marking it asleep would show "schläft" and send wake-ups to a running PC
+                        if h["fails"] in (3, 20) or h["fails"] % 100 == 0:
+                            log(f"Host {h['name']}: status slow ({e}), the PC is on")
                     elif hid in self.known.machines:
                         h["asleep"] = True  # off or asleep: it can be woken
                         h["error"] = ""
