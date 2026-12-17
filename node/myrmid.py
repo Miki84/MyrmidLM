@@ -10380,6 +10380,9 @@ class Router:
         self.on_timings = None  # callback(timings) for requests the master's big model ran alone
         # The dashboard's monitor: the last requests with their tokens and speeds.
         self.reqlog: collections.deque = collections.deque(maxlen=500)
+        # Requests running now (handed to a model, answer not finished): the monitor's "Jetzt in Arbeit"
+        self.active: dict = {}
+        self.active_seq = 0
         self.reqtotals = {"since": int(time.time()), "n": 0, "prompt": 0, "reused": 0, "output": 0,
                           "pp_ms": 0.0, "tg_ms": 0.0}
         # Kept across restarts (STATS_FILE): sums per day, hour, model, key and client, and the last requests
@@ -11736,6 +11739,19 @@ class Router:
                     backend.inflight += 1
                     backend.served += 1
                     router.last_request = time.time()
+                    router.active_seq += 1
+                    aid = router.active_seq
+                    kid = getattr(self, "key_id", "") or ""
+                    try:
+                        stream = bool(raw and json.loads(raw).get("stream"))
+                    except (ValueError, TypeError, AttributeError):
+                        stream = False
+                    router.active[aid] = {
+                        "t": time.time(), "where": backend.where, "model": backend.group or backend.label,
+                        "role": backend.name, "reason": reason, "stream": stream, "first": 0.0, "out_bytes": 0,
+                        "client": client_name(self.headers.get("User-Agent") or ""), "ip": client_ip(self),
+                        "key": "Admin" if kid == "admin" else (router.keys.get(kid) or {}).get("name") or "",
+                        "path": self.path.split("?", 1)[0]}
                 tail = b""
                 started, status = time.time(), 0
                 try:
@@ -11790,6 +11806,10 @@ class Router:
                             chunk = resp.read1(65536)
                             if not chunk:
                                 break
+                            act = router.active.get(aid)
+                            if act is not None:
+                                act["first"] = act["first"] or time.time()
+                                act["out_bytes"] += len(chunk)
                             self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
                             self.wfile.flush()
                             tail = (tail + chunk)[-16384:]
@@ -11801,6 +11821,7 @@ class Router:
                     with router.lock:
                         alone = alone and backend.inflight == 1
                         backend.inflight -= 1
+                        router.active.pop(aid, None)
                     if self.path.split("?", 1)[0].rstrip("/").endswith(("completions", "messages", "responses")):
                         try:
                             router.note_request(backend, status, tail, raw, reason, started, alone,
@@ -11882,8 +11903,26 @@ class Router:
                         for e in self.reqlog:  # keep it, so the host need not keep the request
                             if e["t"] == r["t"] and e.get("where") == r.get("where"):
                                 e["hit"], e["pcie"] = got
+        now = time.time()
         with self.lock:
-            return {"requests": reqs, "totals": dict(self.reqtotals)}
+            active = [dict(a) for a in self.active.values()]
+            queues = {}  # what the hosts report: running and waiting in llama-server's own queue
+            for b in self.backends:
+                if b.inflight:
+                    queues[b.where] = queues.get(b.where, 0) + b.inflight
+        live = []
+        for a in sorted(active, key=lambda x: x["t"]):
+            secs = now - a["t"]
+            # a streamed answer shows when its first tokens came; before that it waits for a slot or reads
+            # the prompt (llama-server does not say which); a non-streamed one only ends
+            state = "schreibt" if a["first"] else ("wartet oder liest" if a["stream"] else "in Arbeit")
+            live.append({"since": int(a["t"]), "secs": round(secs, 1), "state": state, "where": a["where"],
+                         "model": a["model"], "role": a["role"], "reason": a["reason"], "client": a["client"],
+                         "key": a["key"], "host": client_host(a["ip"]) if a.get("ip") else "", "ip": a.get("ip") or "",
+                         "first_s": round(a["first"] - a["t"], 1) if a["first"] else None,
+                         "kb": round(a["out_bytes"] / 1024, 1)})
+        with self.lock:
+            return {"requests": reqs, "totals": dict(self.reqtotals), "active": live}
 
     def start(self, host: str, port: int) -> bool:
         import threading
