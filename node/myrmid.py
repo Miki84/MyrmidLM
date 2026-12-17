@@ -4256,7 +4256,8 @@ class Dashboard:
                                  "/api/update": lambda b: self.updater.api(b) if self.updater else {"ok": False},
                                  "/api/wake": lambda b: {"ok": self.sup.known.wake(str(b.get("id") or ""), force=True)},
                                  "/api/hosts": self.hosts.api if self.hosts else (lambda b: {"error": "no hosts"}),
-                                 "/api/keys": lambda b: self.router.keys_api(b) if self.router else {"error": "kein Router"}},
+                                 "/api/keys": lambda b: self.router.keys_api(b) if self.router else {"error": "kein Router"},
+                                 "/api/cancel": lambda b: self.router.cancel(b) if self.router else {"ok": False}},
                                 key=self.sp.key, public=("/",), streams={"/api/chat": self.chat})
         if not _start_http(self.args.host, self.args.dashboard_port, handler):
             return None
@@ -10383,6 +10384,7 @@ class Router:
         # Requests running now (handed to a model, answer not finished): the monitor's "Jetzt in Arbeit"
         self.active: dict = {}
         self.active_seq = 0
+        self.active_conn: dict = {}  # id -> the connection to the model server (to cancel from the dashboard)
         self.reqtotals = {"since": int(time.time()), "n": 0, "prompt": 0, "reused": 0, "output": 0,
                           "pp_ms": 0.0, "tg_ms": 0.0}
         # Kept across restarts (STATS_FILE): sums per day, hour, model, key and client, and the last requests
@@ -11747,11 +11749,12 @@ class Router:
                     except (ValueError, TypeError, AttributeError):
                         stream = False
                     router.active[aid] = {
-                        "t": time.time(), "where": backend.where, "model": backend.group or backend.label,
+                        "id": aid, "t": time.time(), "where": backend.where, "model": backend.group or backend.label,
                         "role": backend.name, "reason": reason, "stream": stream, "first": 0.0, "out_bytes": 0,
                         "client": client_name(self.headers.get("User-Agent") or ""), "ip": client_ip(self),
                         "key": "Admin" if kid == "admin" else (router.keys.get(kid) or {}).get("name") or "",
                         "path": self.path.split("?", 1)[0]}
+                    router.active_conn[aid] = conn
                 tail = b""
                 started, status = time.time(), 0
                 try:
@@ -11773,9 +11776,16 @@ class Router:
                                 conn.close()
                                 conn = conn_cls(u.hostname, u.port or (443 if u.scheme == "https" else 80),
                                                 timeout=900)
+                                router.active_conn[aid] = conn
                                 conn.request(method, path, body=fix_effort(raw, backend.efforts), headers=headers)
                                 resp, pre = conn.getresponse(), b""
-                    except OSError as e:
+                    except (OSError, http.client.HTTPException) as e:
+                        if (router.active.get(aid) or {}).get("cancelled"):
+                            status = 499
+                            return self._json(499, {"error": {"message": "Die Anfrage wurde im Dashboard abgebrochen.",
+                                                              "type": "cancelled", "code": "myrmid_cancelled"}})
+                        if not isinstance(e, OSError):
+                            raise
                         status = 502
                         if fallback and not self.wfile.closed:
                             with router.lock:  # until the health check sees it again
@@ -11816,12 +11826,25 @@ class Router:
                         self.wfile.write(b"0\r\n\r\n")
                     except (BrokenPipeError, ConnectionResetError):
                         status = 499  # client went away; closing the backend stops its generation
+                    except (OSError, http.client.HTTPException):
+                        if not (router.active.get(aid) or {}).get("cancelled"):
+                            raise
+                        status = 499  # cancelled in the dashboard: the answer ends here
+                        try:
+                            note = (b'data: {"error":{"message":"Die Anfrage wurde im Dashboard abgebrochen.",'
+                                    b'"type":"cancelled"}}\n\n') if (router.active.get(aid) or {}).get("stream") else b""
+                            if note:
+                                self.wfile.write(f"{len(note):x}\r\n".encode() + note + b"\r\n")
+                            self.wfile.write(b"0\r\n\r\n")
+                        except OSError:
+                            pass
                 finally:
                     conn.close()
                     with router.lock:
                         alone = alone and backend.inflight == 1
                         backend.inflight -= 1
                         router.active.pop(aid, None)
+                        router.active_conn.pop(aid, None)
                     if self.path.split("?", 1)[0].rstrip("/").endswith(("completions", "messages", "responses")):
                         try:
                             router.note_request(backend, status, tail, raw, reason, started, alone,
@@ -11887,6 +11910,29 @@ class Router:
         if key_id and key_id != "admin":
             self.note_key_use(key_id, e["model"], prompt, reused, out, e["secs"], status < 400, ip)
 
+    def cancel(self, body: dict) -> dict:
+        """The dashboard stops a request: the connection to the model server is closed, so llama-server stops
+        working on it (also when it still waits for a slot), and the client gets an error or the answer so far."""
+        import socket as _socket
+
+        try:
+            aid = int(body.get("id"))
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "id fehlt"}
+        with self.lock:
+            a, conn = self.active.get(aid), self.active_conn.get(aid)
+            if not a:
+                return {"ok": False, "error": "Die Anfrage läuft nicht mehr."}
+            a["cancelled"] = True
+        log(f"Router: request {aid} ({a.get('client') or '?'} -> {a.get('model')}@{a.get('where')}) cancelled "
+            "in the dashboard")
+        try:
+            if conn is not None and conn.sock is not None:
+                conn.sock.shutdown(_socket.SHUT_RDWR)
+        except OSError:
+            pass
+        return {"ok": True}
+
     def monitor(self) -> dict:
         with self.lock:
             reqs = list(self.reqlog)[-200:][::-1]
@@ -11916,7 +11962,7 @@ class Router:
             # a streamed answer shows when its first tokens came; before that it waits for a slot or reads
             # the prompt (llama-server does not say which); a non-streamed one only ends
             state = "schreibt" if a["first"] else ("wartet oder liest" if a["stream"] else "in Arbeit")
-            live.append({"since": int(a["t"]), "secs": round(secs, 1), "state": state, "where": a["where"],
+            live.append({"id": a.get("id"), "cancelled": bool(a.get("cancelled")), "since": int(a["t"]), "secs": round(secs, 1), "state": state, "where": a["where"],
                          "model": a["model"], "role": a["role"], "reason": a["reason"], "client": a["client"],
                          "key": a["key"], "host": client_host(a["ip"]) if a.get("ip") else "", "ip": a.get("ip") or "",
                          "first_s": round(a["first"] - a["t"], 1) if a["first"] else None,
