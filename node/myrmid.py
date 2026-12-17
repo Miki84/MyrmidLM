@@ -11607,7 +11607,16 @@ class Router:
                 if gated is not backend:
                     reason += f", Key erlaubt {backend.group or backend.label} nicht"
                 try:
-                    self._forward(gated, "POST", raw, reason)
+                    if self._forward(gated, "POST", raw, reason, fallback=True) is False:
+                        alt = router.instead_of(gated, body if isinstance(body, dict) else None)
+                        if alt is not None and kid and kid != "admin" and not router.key_models_ok(kid, alt):
+                            alt = None
+                        if alt is None:
+                            return self._json(502, {"error": {"message": "the model's server is unreachable"
+                                                              if self._external() else
+                                                              f"{gated.where} ({gated.label}) unreachable, "
+                                                              "no other model ready"}})
+                        self._forward(alt, "POST", raw, reason + f", {gated.where} nicht erreichbar")
                 finally:
                     if kid and kid != "admin":
                         router.key_done(kid)
@@ -11689,7 +11698,10 @@ class Router:
                     self.wfile.write(data)
                     return
 
-            def _forward(self, backend: Backend, method: str, raw: Optional[bytes], reason: str) -> None:
+            def _forward(self, backend: Backend, method: str, raw: Optional[bytes], reason: str,
+                         fallback: bool = False) -> Optional[bool]:
+                """fallback: if the server can't be reached at all, nothing is answered yet and False comes back,
+                so the caller can send the request to another model (a server that just restarted, crashed)."""
                 raw = fix_effort(default_effort(raw, self.path, backend.effort), backend.efforts)
                 u = urlsplit(backend.base)
                 conn_cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
@@ -11734,6 +11746,11 @@ class Router:
                                 resp, pre = conn.getresponse(), b""
                     except OSError as e:
                         status = 502
+                        if fallback and not self.wfile.closed:
+                            with router.lock:  # until the health check sees it again
+                                backend.healthy, backend.status = False, "down"
+                            log(f"Router: {backend.where} ({backend.label}) unreachable ({e}), trying another model")
+                            return False
                         return self._json(502, {"error": {"message": "the model's server is unreachable"
                                                           if self._external() else
                                                           f"{backend.where} ({backend.label}) unreachable: {e}"}})
