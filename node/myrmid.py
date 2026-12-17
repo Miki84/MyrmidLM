@@ -1379,6 +1379,12 @@ def _build_server(args, quiet: bool = False) -> ServerPlan:
     if not Path(model).is_file():
         die(f"No such model: {model}")
     m = gguf_info(model, args.ctx, getattr(args, "kv", "f16"))
+    if m.n_ctx_train and args.ctx and args.ctx > m.n_ctx_train:
+        # llama-server caps the slot at the training context anyway ("capping"): planning the KV cache for more
+        # only pushes layers off the GPU (131072 for a 32768 model: half the layers in RAM, a sixth of the speed)
+        log(f"Context {args.ctx} is more than the model was trained for: {m.n_ctx_train} instead")
+        args.ctx = m.n_ctx_train
+        m = gguf_info(model, args.ctx, getattr(args, "kv", "f16"))
     args.ple_mb = m.ple_mb
     if m.ple_mb and not quiet:
         log(f"n-gram table {m.ple_mb / 1024:.0f} GB: stays in RAM (or is read from the SSD when RAM is short)")
