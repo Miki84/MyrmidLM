@@ -6535,8 +6535,15 @@ def _ext_catalog(conf: dict, d: Path, x: Optional["Ext"] = None) -> dict:
     # Strata's and PolyStrata's setup choose them (e.g. PolyStrata's GLM 5.3 Flash: 3.0BIT, UD-IQ2_XXS, REAP50-Q3_K_M)
     code = ("import json, setup\nout = {}\nshared = getattr(setup, 'MODELS', {}) or {}\n"
             "about = lambda d: (str(d.get('about') or '') if isinstance(d, dict) else '')[:160]\n"
-            "for tab in ('FAMILIES', 'PREVIEW_FAMILIES', 'HY4_FAMILIES', 'INKLING_FAMILIES'):\n"
-            "    for k, v in getattr(setup, tab, {}).items():\n"
+            # every *_FAMILIES table of setup (Qwen4, Ling 3.2 ... came as tables of their own), FAMILIES first
+            "tabs = ['FAMILIES'] + sorted(n for n in dir(setup) if n.endswith('_FAMILIES') and not n.startswith('_'))\n"
+            "for tab in tabs:\n"
+            "    t = getattr(setup, tab, None)\n"
+            "    if not isinstance(t, dict):\n"
+            "        continue\n"
+            "    for k, v in t.items():\n"
+            "        if k in out or not isinstance(v, dict):\n"
+            "            continue\n"
             "        ms = {str(m): about(d) for m, d in (v.get('models') or {}).items()}\n"
             "        if not ms:\n"
             "            ms = {str(m): about(d) for m, d in shared.items() if k in (d.get('families') if isinstance(d, dict)"
