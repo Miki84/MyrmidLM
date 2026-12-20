@@ -7389,26 +7389,43 @@ def _strata_run_job(conf: dict, d: Path, cmd: list[str], what: str, env: Optiona
 
 def _strata_family_model(conf: dict, d: Path, cfg: str) -> tuple[str, str]:
     """setup.sh's --family and --model of a configuration: its model_name is the family's name + "-" + the model
-    (qwen3.8-flash-next-iq3_s); the family names come from Strata's own setup.py."""
+    (qwen3.8-flash-next-iq3_s, qwen4-35b-a3b-ultra); families and their model keys come from Strata's own setup.py,
+    every *_FAMILIES table of it. The model goes back in setup's own spelling (IQ3_S, but Qwen4's "Ultra")."""
     try:
         name = str(json.loads((_strata_work(d) / cfg).read_text()).get("model_name") or "")
     except (OSError, ValueError, AttributeError):
         name = ""
-    fams = {"qwen3.8-flash-next": "qwen"}
+    fams: dict = {"qwen3.8-flash-next": ("qwen", [])}
     try:
-        r = _run_as(conf["user"], [str(_strata_work(d) / ".venv" / "bin" / "python"), "-c",
-                                   "import json, setup; print(json.dumps({k: v.get('name') for k, v in "
-                                   "{**setup.FAMILIES, **getattr(setup, 'PREVIEW_FAMILIES', {})}.items()}))"],
+        code = ("import json, setup\n"
+                "tabs = ['FAMILIES'] + sorted(n for n in dir(setup) if n.endswith('_FAMILIES') and not n.startswith('_'))\n"
+                "out = {}\n"
+                "for tab in tabs:\n"
+                "    t = getattr(setup, tab, None)\n"
+                "    if not isinstance(t, dict):\n"
+                "        continue\n"
+                "    for k, v in t.items():\n"
+                "        if isinstance(v, dict) and v.get('name') and k not in out:\n"
+                "            out[k] = {'name': v['name'], 'models': list(v.get('models') or [])}\n"
+                "print(json.dumps(out))\n")
+        r = _run_as(conf["user"], [str(_strata_work(d) / ".venv" / "bin" / "python"), "-c", code],
                     cwd=_strata_work(d), env=_strata_user_env(conf), capture_output=True, text=True, timeout=60)
         got = json.loads(r.stdout.strip().splitlines()[-1]) if r.returncode == 0 and r.stdout.strip() else {}
-        fams = {v: k for k, v in got.items() if v} or fams
-    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+        fams = {v["name"]: (k, v.get("models") or []) for k, v in got.items()} or fams
+    except (OSError, ValueError, IndexError, KeyError, TypeError, subprocess.TimeoutExpired):
         pass
-    for fname in sorted(fams, key=len, reverse=True):  # the longest name that fits: -coder before the base
-        if name.startswith(fname + "-"):
-            return fams[fname], name[len(fname) + 1:].upper()
-    # no model_name: the file name says the model (strata-iq3_s.json); the family stays setup's default
-    return "", cfg[len("strata-"):-len(".json")].upper()
+
+    def spelled(rest: str, models: list) -> str:
+        return next((m for m in models if str(m).lower() == rest.lower()), rest.upper())
+
+    stem = cfg[len("strata-"):-len(".json")] if cfg.startswith("strata-") and cfg.endswith(".json") else ""
+    for probe in (name, stem):  # model_name, else the file name (strata-qwen4-35b-a3b-ultra.json)
+        for fname in sorted(fams, key=len, reverse=True):  # the longest name that fits: -coder before the base
+            if probe.lower().startswith(fname.lower() + "-"):
+                key, models = fams[fname]
+                return key, spelled(probe[len(fname) + 1:], models)
+    # neither names a family: the file name says the model (strata-iq3_s.json); the family stays setup's default
+    return "", stem.upper()
 
 
 def _strata_config_settings(d: Path, x: Optional["Ext"] = None) -> dict:
