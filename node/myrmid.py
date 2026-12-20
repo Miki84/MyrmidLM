@@ -6081,9 +6081,13 @@ STRATA_X = Ext("strata", "Strata", "https://github.com/Niko1221/Strata.git", "te
                ("IQ3_S", "IQ3_XXS", "IQ2_XS", "Q2_0", "IQ1_M", "Q8_0"), "IQ3_S", True, True,
                kind="strata", size="40-90 GB", dir_names=("strata", "Strata"))
 MAYA_X = Ext("maya", "Maya", "https://github.com/mw00/project-maya.git", "",
-             ("glm-maya-s", "glm-maya-s24", "glm-maya-xs", "glm-maya-m", "glm-maya-l",
+             ("glm-maya-s", "glm-maya-s24", "glm-maya-xs", "glm-maya-m", "glm-maya-l", "glm-5.3-maya-xs",
+              "deepseek-1214-maya-xs", "deepseek-1214-maya-s", "deepseek-1214-maya-m", "deepseek-1214-ud-q4_k_xl",
               "deepseek-maya-xs", "deepseek-maya-s", "deepseek-maya-m", "minimax-maya-xs", "minimax-maya-s",
-              "hy4-flash-maya-xs", "hy4-flash-maya-s", "hy4-flash-maya-m", "hy4-flash-maya-l"), "glm-maya-s", False, False,
+              "hy4-flash-maya-xs", "hy4-flash-maya-s", "hy4-flash-maya-m", "hy4-flash-maya-l",
+              "ling-3.2-air-maya-s", "ling-3.2-air-maya-m", "ling-3.2-air-maya-l",
+              "nemochonk-maya-s", "nemochonk-maya-m", "nemochonk-maya-l",
+              "inkling-2-small", "inkling-2-mini", "qwen4"), "glm-maya-s", False, False,
              kind="maya", size="70-520 GB je nach Modell", dir_names=("maya", "project-maya", "Maya"))
 # PolyStrata: Strata's layout, setup and server (strata-*.json, --engine strata) with an engine of its own for many
 # more models; its install takes "family:model" (setup.sh --family ... --model ...)
@@ -6523,12 +6527,17 @@ def _ext_catalog(conf: dict, d: Path, x: Optional["Ext"] = None) -> dict:
         return {"hf": {"title": "Hugging Face (vLLM)",
                        "models": {k: f"{v[0]}: {v[1]}" for k, v in VLLM_MODELS.items()}}}
     if x.kind == "maya":
-        titles = {"glm": "GLM-5.3-Flash", "deepseek": "DeepSeek-V4.1-Flash", "minimax": "MiniMax-M3.1-Flash",
-                  "hy4": "Tencent Hy4-Flash"}
+        # Maya's model keys by family (its README, "Pick your model"); the first prefix that fits names the family
+        fams = (("deepseek-1214", "deepseek1214", "DeepSeek-V4.1-Flash-1214 (neu)"),
+                ("deepseek", "deepseek", "DeepSeek-V4.1-Flash-1017"), ("glm-5.3-", "glm53", "GLM-5.3"),
+                ("glm", "glm", "GLM-5.3-Flash"), ("minimax", "minimax", "MiniMax-M3.1-Flash"),
+                ("hy4", "hy4", "Tencent Hy4-Flash"), ("ling", "ling", "inclusionAI Ling-3.2-Air"),
+                ("nemochonk", "nemochonk", "Mistral 5 Nano"), ("inkling-2-small", "inkling2s", "Inkling 2 Small"),
+                ("inkling", "inkling2m", "Inkling 2 Mini"), ("qwen4", "qwen4", "Qwen4-35B-A3B"))
         out: dict = {}
         for m in x.models:
-            fam = m.split("-")[0]
-            out.setdefault(fam, {"title": titles.get(fam, fam), "models": {}})["models"][m] = ""
+            key, title = next(((k, t) for p, k, t in fams if m.startswith(p)), (m.split("-")[0], m.split("-")[0]))
+            out.setdefault(key, {"title": title, "models": {}})["models"][m] = ""
         return out
     out = {"qwen": {"title": "Qwen3.8-Flash-Next", "models": {m: "" for m in STRATA_X.models}}}
     # A family's sizes: its own "models", else the shared MODELS whose "families" name it (none named: Qwen's), as
