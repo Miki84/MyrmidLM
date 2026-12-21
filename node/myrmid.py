@@ -10304,7 +10304,7 @@ ROUTER_EXTERNAL = CONFIG_DIR / "external.json"  # other OpenAI servers in the ro
 ROUTER_SUBJECTS = CONFIG_DIR / "router-subjects.json"  # subjects (programming, reports ...) -> a model by name
 STATS_FILE = CONFIG_DIR / "stats.json"  # the router's use over time: per day, hour, model, key, client; last requests
 STATS_DAYS, STATS_HOURS, STATS_RECENT = 400, 72, 300
-STATS_FIELDS = ("n", "prompt", "reused", "output", "pp_ms", "tg_ms", "secs", "errors", "images", "compress")
+STATS_FIELDS = ("n", "prompt", "reused", "output", "pp_ms", "tg_ms", "secs", "errors", "images", "compress", "ttft_s", "ttft_n")
 STATS_MAX_FIELDS = ("fill_max",)  # kept as the highest value, not summed
 COMPRESS_FROM = 0.4  # a prompt at least this full (share of the context) that shrinks to
 COMPRESS_TO = 0.5    # at most this share of itself on the next request of the same client: "komprimiert?"
@@ -10621,6 +10621,9 @@ class Router:
         b["errors"] = b.get("errors", 0) + (1 if (e.get("status") or 0) >= 400 else 0)
         b["images"] = b.get("images", 0) + (1 if e.get("image") else 0)
         b["compress"] = b.get("compress", 0) + (1 if e.get("compressed") else 0)
+        if e.get("ttft") is not None and (e.get("status") or 0) < 400:
+            b["ttft_s"] = round(b.get("ttft_s", 0) + float(e["ttft"]), 2)
+            b["ttft_n"] = b.get("ttft_n", 0) + 1
         if e.get("fill"):
             b["fill_max"] = max(float(b.get("fill_max") or 0), float(e["fill"]))
 
@@ -11933,6 +11936,8 @@ class Router:
                     with router.lock:
                         alone = alone and backend.inflight == 1
                         backend.inflight -= 1
+                        first_at = (router.active.get(aid) or {}).get("first") or 0.0
+                        streamed = bool((router.active.get(aid) or {}).get("stream"))
                         router.active.pop(aid, None)
                         router.active_conn.pop(aid, None)
                     if self.path.split("?", 1)[0].rstrip("/").endswith(("completions", "messages", "responses")):
@@ -11940,7 +11945,8 @@ class Router:
                             router.note_request(backend, status, tail, raw, reason, started, alone,
                                                 decide_ms=getattr(self, "decide_ms", 0),
                                                 client=self.headers.get("User-Agent") or "", ip=client_ip(self),
-                                                key_id=getattr(self, "key_id", "") or "")
+                                                key_id=getattr(self, "key_id", "") or "",
+                                                first_s=(first_at - started) if streamed and first_at else None)
                         except Exception as e:  # noqa: BLE001 - the monitor must never break serving
                             log(f"Monitor: {e}")
                     found = re.findall(rb'"timings"\s*:\s*(\{[^{}]*\})', tail) if alone and tail else []
@@ -11959,7 +11965,7 @@ class Router:
 
     def note_request(self, b: Backend, status: int, tail: bytes, raw: Optional[bytes], reason: str,
                      started: float, alone: bool, decide_ms: int = 0, client: str = "", ip: str = "",
-                     key_id: str = "") -> None:
+                     key_id: str = "", first_s: Optional[float] = None) -> None:
         """One line for the monitor: from llama-server's "timings" (tokens
         read, reused from the cache, written, and the speeds), else from the
         OpenAI "usage" an external server sends."""
@@ -11986,6 +11992,15 @@ class Router:
              "key": "Admin" if key_id == "admin" else (self.keys.get(key_id) or {}).get("name") or "",
              # speculative decoding (MTP or a draft model): share of the guessed tokens the model kept
              "spec": round(int(t.get("draft_n_accepted") or 0) / int(t["draft_n"]), 2) if t.get("draft_n") else None}
+        # time to the first token: measured when the answer was streamed (the first piece the server sent);
+        # otherwise worked out from the engine's timings: the whole time less the time it spent writing
+        tg_s = float(t.get("predicted_ms") or 0) / 1000
+        if first_s is not None and first_s >= 0:
+            e["ttft"] = round(first_s, 2)
+        elif t and status < 400 and e["secs"] > 0:
+            e["ttft"], e["ttft_est"] = round(max(e["secs"] - tg_s, 0), 2), True
+        if e.get("ttft") is not None and t.get("prompt_ms") is not None:  # of it: reading the prompt, the rest waiting
+            e["ttft_read"] = round(min(float(t.get("prompt_ms") or 0) / 1000, e["ttft"]), 2)
         if e["ctx"] and prompt:  # how full the context was: prompt + answer of the context the model runs with
             e["fill"] = round(min((prompt + out) / e["ctx"], 9.99), 3)
         with self.lock:
