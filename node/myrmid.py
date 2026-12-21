@@ -7084,7 +7084,14 @@ def strata_apply_request(x: Optional["Ext"] = None) -> None:
                         cmd += ["--cuda", "12"]
                         _strata_log(f"GPU {', '.join(map(str, sorted(old)))} ist älter als RTX 20: CUDA-12-Engine", x)
                         env = strata_cuda12_env(x)
+            path = _strata_work(d) / cfg if cfg else None
+            try:
+                before = json.loads(path.read_text()) if not add and x.kind == "strata" and path and path.is_file() else {}
+            except (OSError, ValueError):
+                before = {}
             _strata_run_job(conf, d, cmd, "Einrichtung", env, x=x, hours=10 if add else 3)
+            if before:
+                _strata_keep_cards(path, before, sel, x)
             _strata_write_info(conf, x=x, catalog=True)  # the new settings (and configuration) for the card
 
     except _Done:
@@ -7094,6 +7101,45 @@ def strata_apply_request(x: Optional["Ext"] = None) -> None:
         log(f"{x.label}: {act} failed: {e}")
     res["done_at"] = time.time()
     _strata_write_info(conf, res, x=x)
+
+
+def _strata_keep_cards(path: Path, before: dict, sel: list, x: Optional["Ext"] = None) -> None:
+    """After setup wrote a configuration anew (context, KV): the cards it ran on before. Some families' setup
+    (Qwen4) saves only the main card, the gpu_roles stay, and Strata then ignores the roles ("gpu was edited by
+    hand") and runs on one card. The roles (or the card list) of before are written back."""
+    try:
+        st = path.stat()
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return
+    roles = before.get("gpu_roles") if isinstance(before.get("gpu_roles"), dict) else {}
+    on = sorted(int(k) for k, v in roles.items() if str(k).isdigit() and v != "off")
+    main = [int(k) for k, v in roles.items() if str(k).isdigit() and v == "main"]
+    changed = False
+    if roles and len(main) == 1 and (not sel or sorted(sel) == on):
+        want = sorted(i for i in on if i != main[0]) + main
+        if data.get("gpu") != want or data.get("gpu_roles") != roles or data.get("gpu_order") != "as_given":
+            data.update(gpu_roles=roles, gpu=want, gpu_order="as_given", gpus_asked=True)
+            changed = True
+    else:
+        want = sel if len(sel) > 1 else before.get("gpu") if not sel and isinstance(before.get("gpu"), list) else None
+        if want and data.get("gpu") != want:
+            data["gpu"], data["gpus_asked"] = list(want), True
+            data.setdefault("layer_split", before.get("layer_split") or "auto")
+            for k in ("gpu_roles", "gpu_order"):
+                data.pop(k, None)
+            changed = True
+    if not changed:
+        return
+    tmp = path.with_suffix(".cards.tmp")
+    try:
+        tmp.write_text(json.dumps(data, indent=2) + "\n")
+        os.chown(tmp, st.st_uid, st.st_gid)
+        os.chmod(tmp, st.st_mode & 0o777)
+        os.replace(tmp, path)
+        _strata_log(f"Karten von {path.name} wiederhergestellt: GPU {', '.join(map(str, data['gpu']))}", x)
+    except OSError as e:
+        _strata_log(f"Karten von {path.name} nicht wiederhergestellt: {e}", x)
 
 
 def _maya_cuda_args(env: dict) -> list:
