@@ -10303,7 +10303,11 @@ ROUTER_EXTERNAL = CONFIG_DIR / "external.json"  # other OpenAI servers in the ro
 ROUTER_SUBJECTS = CONFIG_DIR / "router-subjects.json"  # subjects (programming, reports ...) -> a model by name
 STATS_FILE = CONFIG_DIR / "stats.json"  # the router's use over time: per day, hour, model, key, client; last requests
 STATS_DAYS, STATS_HOURS, STATS_RECENT = 400, 72, 300
-STATS_FIELDS = ("n", "prompt", "reused", "output", "pp_ms", "tg_ms", "secs", "errors", "images")
+STATS_FIELDS = ("n", "prompt", "reused", "output", "pp_ms", "tg_ms", "secs", "errors", "images", "compress")
+STATS_MAX_FIELDS = ("fill_max",)  # kept as the highest value, not summed
+COMPRESS_FROM = 0.4  # a prompt at least this full (share of the context) that shrinks to
+COMPRESS_TO = 0.5    # at most this share of itself on the next request of the same client: "komprimiert?"
+COMPRESS_WITHIN_S = 3 * 3600
 API_KEYS = CONFIG_DIR / "api-keys.json"  # the router's keys beside the master's own: name, hash, use (0600)
 API_KEY_DAYS = 400  # how many days of use per key are kept (a year and a bit, for "30 Tage" and the year)
 # Subjects: a request whose text has the subject's words goes to its model (by name). Off until switched on, and a
@@ -10615,6 +10619,9 @@ class Router:
         b["secs"] = round(b.get("secs", 0) + float(e.get("secs") or 0), 1)
         b["errors"] = b.get("errors", 0) + (1 if (e.get("status") or 0) >= 400 else 0)
         b["images"] = b.get("images", 0) + (1 if e.get("image") else 0)
+        b["compress"] = b.get("compress", 0) + (1 if e.get("compressed") else 0)
+        if e.get("fill"):
+            b["fill_max"] = max(float(b.get("fill_max") or 0), float(e["fill"]))
 
     @staticmethod
     def _stats_origin(e: dict) -> str:
@@ -10685,6 +10692,9 @@ class Router:
         def add(acc: dict, b: dict) -> None:
             for f in STATS_FIELDS:
                 acc[f] = round(acc.get(f, 0) + (b.get(f) or 0), 1)
+            for f in STATS_MAX_FIELDS:
+                if b.get(f):
+                    acc[f] = max(float(acc.get(f) or 0), float(b[f]))
 
         with self.lock:
             st = json.loads(json.dumps(self.stats.get("days") or {}))
@@ -11975,7 +11985,10 @@ class Router:
              "key": "Admin" if key_id == "admin" else (self.keys.get(key_id) or {}).get("name") or "",
              # speculative decoding (MTP or a draft model): share of the guessed tokens the model kept
              "spec": round(int(t.get("draft_n_accepted") or 0) / int(t["draft_n"]), 2) if t.get("draft_n") else None}
+        if e["ctx"] and prompt:  # how full the context was: prompt + answer of the context the model runs with
+            e["fill"] = round(min((prompt + out) / e["ctx"], 9.99), 3)
         with self.lock:
+            self._note_compress(e)
             self.reqlog.append(e)
             tot = self.reqtotals
             tot["n"] += 1
@@ -11988,6 +12001,27 @@ class Router:
         self._save_stats()
         if key_id and key_id != "admin":
             self.note_key_use(key_id, e["model"], prompt, reused, out, e["secs"], status < 400, ip)
+
+    def _note_compress(self, e: dict) -> None:
+        """Marks a request as "komprimiert?" (caller holds the lock): its client (PC and program) and model sent a
+        prompt that filled at least COMPRESS_FROM of the context, and now one at most COMPRESS_TO of that size:
+        agents like Hermes summarize the conversation then. Another, shorter chat of the same client looks the
+        same, so it is a hint, not a certainty."""
+        if not e.get("prompt") or (e.get("status") or 0) >= 400 or not e.get("ctx"):
+            return
+        last = getattr(self, "ctx_last", None)
+        if last is None:
+            last = self.ctx_last = {}
+        k = (self._stats_origin(e), e.get("model") or "")
+        prev = last.get(k)
+        if prev and e["t"] - prev[0] <= COMPRESS_WITHIN_S and prev[1] >= COMPRESS_FROM * e["ctx"] \
+                and e["prompt"] <= COMPRESS_TO * prev[1]:
+            e["compressed"] = True
+            e["compressed_from"] = prev[1]
+        last[k] = (e["t"], e["prompt"])
+        if len(last) > 500:
+            for old in sorted(last, key=lambda x: last[x][0])[:100]:
+                last.pop(old, None)
 
     def cancel(self, body: dict) -> dict:
         """The dashboard stops a request: the connection to the model server is closed, so llama-server stops
