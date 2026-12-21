@@ -4257,7 +4257,8 @@ class Dashboard:
                                  "/api/wake": lambda b: {"ok": self.sup.known.wake(str(b.get("id") or ""), force=True)},
                                  "/api/hosts": self.hosts.api if self.hosts else (lambda b: {"error": "no hosts"}),
                                  "/api/keys": lambda b: self.router.keys_api(b) if self.router else {"error": "kein Router"},
-                                 "/api/cancel": lambda b: self.router.cancel(b) if self.router else {"ok": False}},
+                                 "/api/cancel": lambda b: self.router.cancel(b) if self.router else {"ok": False},
+                                 "/api/requests": lambda b: self.router.requests_all() if self.router else {"requests": []}},
                                 key=self.sp.key, public=("/",), streams={"/api/chat": self.chat})
         if not _start_http(self.args.host, self.args.dashboard_port, handler):
             return None
@@ -12045,6 +12046,13 @@ class Router:
         except OSError:
             pass
         return {"ok": True}
+
+    def requests_all(self) -> dict:
+        """Every request the monitor keeps (the last 500, newest first), for the dashboard's filters."""
+        with self.lock:
+            reqs = list(self.reqlog)[::-1]
+        return {"requests": [{**r, "host": client_host(r.get("ip") or "")} if r.get("ip") else r for r in reqs],
+                "kept": self.reqlog.maxlen}
 
     def monitor(self) -> dict:
         with self.lock:
