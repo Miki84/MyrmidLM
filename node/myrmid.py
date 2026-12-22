@@ -1399,6 +1399,8 @@ def _build_server(args, quiet: bool = False) -> ServerPlan:
     for d in devices:  # memory kept for the router's fast model
         if d.name in getattr(args, "reserve_mb", {}):
             d.free_mb = max(0, int(d.free_mb - args.reserve_mb[d.name]))
+        if SHARED_GPU_MB.get(d.name):  # a side model (speech recognition) beside the big one on this GPU
+            d.free_mb = max(0, int(d.free_mb - SHARED_GPU_MB[d.name]))
     local_gpus = usable_gpus(devices)
     only = getattr(args, "only_devices", None)
     if only:  # a host with one model per GPU: this model gets its GPU (and its share of the RAM)
@@ -5726,6 +5728,40 @@ IMAGE_CPU_THREADS = 8
 SDCPP_DIR = CACHE_DIR / "sdcpp"  # sd.cpp source and build (build-sdcpp.sh)
 COMFY_DIR = CACHE_DIR / "comfyui"  # ComfyUI source and venv (build-comfyui.sh)
 IMAGE_ENGINES = {"sdcpp": "stable-diffusion.cpp", "comfyui": "ComfyUI"}
+HOST_SPEECH = CONFIG_DIR / "host-speech.json"  # the host's speech recognition (Whisper) model and its device
+SPEECH_PORT = HOST_INTERNAL_PORT + 93  # whisper-server on 127.0.0.1; the API port forwards /speech/... to it
+WHISPER_DIR = CACHE_DIR / "whispercpp"  # whisper.cpp source and build (build-whispercpp.sh)
+SPEECH_CPU_THREADS = 4
+_WHISPER_HF = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/"
+# Whisper models (ggml files of whisper.cpp): label, file size, VRAM it takes on a GPU, hint for the dashboard
+WHISPER_MODELS = {
+    "tiny": {"label": "tiny", "file": "ggml-tiny.bin", "size_mb": 75, "vram_mb": 500,
+             "hint": "sehr schnell, ungenau; nur zum Testen"},
+    "base": {"label": "base", "file": "ggml-base.bin", "size_mb": 142, "vram_mb": 600,
+             "hint": "schnell, für klare Sprache brauchbar, läuft gut auf der CPU"},
+    "small": {"label": "small", "file": "ggml-small.bin", "size_mb": 466, "vram_mb": 1100,
+              "hint": "gut für Deutsch auf der CPU, auf einer GPU fast sofort"},
+    "medium": {"label": "medium", "file": "ggml-medium.bin", "size_mb": 1500, "vram_mb": 2400,
+               "hint": "genauer als small, auf der CPU langsam"},
+    "large-v3-turbo-q5_0": {"label": "large-v3-turbo (q5, empfohlen)", "file": "ggml-large-v3-turbo-q5_0.bin",
+                            "size_mb": 547, "vram_mb": 1300,
+                            "hint": "fast so genau wie large-v3, viel schneller; die beste Wahl für eine GPU"},
+    "large-v3-turbo-q8_0": {"label": "large-v3-turbo (q8)", "file": "ggml-large-v3-turbo-q8_0.bin",
+                            "size_mb": 834, "vram_mb": 1600, "hint": "wie q5, minimal genauer"},
+    "large-v3-turbo": {"label": "large-v3-turbo", "file": "ggml-large-v3-turbo.bin", "size_mb": 1600,
+                       "vram_mb": 2200, "hint": "ungepackt, braucht mehr Speicher als q5/q8 ohne hörbaren Gewinn"},
+    "large-v3-q5_0": {"label": "large-v3 (q5)", "file": "ggml-large-v3-q5_0.bin", "size_mb": 1080, "vram_mb": 2300,
+                      "hint": "das genaueste Modell, langsamer als turbo; nur mit GPU sinnvoll"},
+    "large-v3": {"label": "large-v3", "file": "ggml-large-v3.bin", "size_mb": 3100, "vram_mb": 4300,
+                 "hint": "das genaueste Modell ungepackt; nur mit GPU sinnvoll"},
+    "custom": {"label": "Eigenes Modell (URL)", "file": "", "size_mb": 0, "vram_mb": 2500,
+               "hint": "Eine ggml-Datei für whisper.cpp von Hugging Face (…/resolve/main/…bin), z. B. ein auf Deutsch "
+                       "feinabgestimmtes Modell"},
+}
+SPEECH_LANGUAGES = {"auto": "Sprache erkennen", "de": "Deutsch", "en": "Englisch"}
+# GPUs a side model shares with the big model: MB the planner leaves free on them for it (llama.cpp only).
+# The side service sets it; while its process holds the memory already, it is 0 (the probe sees it as used).
+SHARED_GPU_MB: dict = {}
 _HF = "https://huggingface.co/"
 # Image models: one entry, two engines. "sdcpp" lists the files sd-server
 # loads (role -> URL; GGUF where it saves VRAM), "comfy" the files ComfyUI
@@ -7962,6 +7998,7 @@ class HostAgent:
                     st["power"] = gpu_power_info()
                 st["embed"] = node.embed.status()
                 st["image"] = node.image.status()
+                st["speech"] = node.speech.status()
         return st
 
     # Commands ------------------------------------------------------------------
@@ -9384,6 +9421,408 @@ class ImageService:
             time.sleep(min(300, 10 * fails))
 
 
+SPEECH_START_LIMIT_S = 5 * 60
+
+
+class SpeechService:
+    """The host's speech recognition (Whisper, whisper.cpp's whisper-server) next to the big model: on the CPU, on
+    a GPU of its own (RESERVED_GPUS, like embeddings and images) or on a GPU it shares with the big model, which
+    then plans with that much less memory (SHARED_GPU_MB). The host's API port passes /speech/... on with the
+    cluster key; the master offers it as /v1/audio/transcriptions (OpenAI API)."""
+
+    def __init__(self, args, key: str, all_gpus: list):
+        import threading
+
+        self.args, self.key, self.all_gpus = args, key, all_gpus
+        self.models_root = Path(args.models_dir).expanduser()
+        self.lock = threading.RLock()
+        self.conf = self.load()
+        if self.gpu_name() and self.gpu_name() not in {g.name for g in all_gpus}:
+            log(f"Spracherkennung: GPU {self.gpu_name()} gibt es nicht mehr, läuft auf der CPU")
+            self.conf["device"] = "cpu"
+        self.state, self.error, self.progress = ("off" if not self.conf["model"] else "idle"), "", ""
+        self.proc: Optional[subprocess.Popen] = None
+        self.tail: list = []
+        self.job = 0
+        self.started_at = 0.0
+        self.inflight, self.done, self.last_at = 0, 0, 0.0
+        self._share()
+
+    # Config ----------------------------------------------------------------------
+
+    @staticmethod
+    def load() -> dict:
+        conf = {"model": "", "device": "cpu", "language": "auto", "url": ""}
+        try:
+            d = json.loads(HOST_SPEECH.read_text())
+            conf.update({k: str(d.get(k) or conf[k]) for k in conf})
+        except (OSError, ValueError, AttributeError):
+            pass
+        if conf["model"] and conf["model"] not in WHISPER_MODELS:
+            conf["model"] = ""
+        if conf["language"] not in SPEECH_LANGUAGES:
+            conf["language"] = "auto"
+        return conf
+
+    def gpu_name(self, conf: Optional[dict] = None) -> str:
+        dev = (conf or self.conf).get("device") or "cpu"
+        return "" if dev == "cpu" else dev.split(":", 1)[0]
+
+    def shared(self, conf: Optional[dict] = None) -> bool:
+        return ((conf or self.conf).get("device") or "").endswith(":shared")
+
+    def reserved_for(self, conf: dict) -> set:
+        return {self.gpu_name(conf)} if conf.get("model") and self.gpu_name(conf) and not self.shared(conf) else set()
+
+    def reserved(self) -> set:
+        return self.reserved_for(self.conf)
+
+    def share_for(self, conf: dict) -> dict:
+        """{GPU: MB} the big model leaves free for it."""
+        if not (conf.get("model") and self.gpu_name(conf) and self.shared(conf)):
+            return {}
+        return {self.gpu_name(conf): WHISPER_MODELS[conf["model"]]["vram_mb"]}
+
+    def _share(self) -> None:
+        """What the planner keeps free on a shared GPU: nothing once whisper-server runs (its memory is used then)."""
+        want = self.share_for(self.conf)
+        for k in [k for k in SHARED_GPU_MB if k not in want]:
+            SHARED_GPU_MB.pop(k, None)
+        for k, mb in want.items():
+            SHARED_GPU_MB[k] = 0 if self.state == "ready" else mb
+
+    def model_file(self, conf: Optional[dict] = None) -> tuple[str, Path]:
+        conf = conf or self.conf
+        m = WHISPER_MODELS[conf["model"]]
+        url = conf.get("url") if conf["model"] == "custom" else _WHISPER_HF + m["file"]
+        name = url.split("?", 1)[0].rsplit("/", 1)[-1] or "whisper-custom.bin"
+        return url, self.models_root / "whisper" / name
+
+    def installed(self) -> bool:
+        binary = WHISPER_DIR / "build" / "bin" / "whisper-server"
+        return binary.exists() and os.access(binary, os.X_OK) and (WHISPER_DIR / "backend").exists()
+
+    def built_backend(self) -> str:
+        try:
+            return (WHISPER_DIR / "backend").read_text().strip()
+        except OSError:
+            return ""
+
+    def _set(self, state: str, error: str = "", progress: str = "") -> None:
+        with self.lock:
+            self.state, self.error, self.progress = state, error, progress
+        self._share()
+        log(f"Spracherkennung: {state}{': ' + error if error else ''}")
+
+    def begin(self) -> None:
+        with self.lock:
+            self.inflight += 1
+
+    def end(self) -> None:
+        with self.lock:
+            self.inflight = max(0, self.inflight - 1)
+            self.done += 1
+            self.last_at = time.time()
+
+    def status(self) -> dict:
+        devices = [{"name": "cpu", "description": f"CPU ({SPEECH_CPU_THREADS} Threads)"}]
+        for g in self.all_gpus:
+            devices.append({"name": g.name, "description": f"{g.description} (allein)", "total_mb": g.total_mb})
+            devices.append({"name": g.name + ":shared", "description": f"{g.description} (neben dem großen Modell)",
+                            "total_mb": g.total_mb})
+        with self.lock:
+            return {"model": self.conf["model"], "device": self.conf["device"], "language": self.conf["language"],
+                    "url": self.conf["url"], "state": self.state, "error": self.error, "progress": self.progress,
+                    **({"last": self._last_line(), "since": int(time.time() - self.started_at)}
+                       if self.state == "starting" and self.started_at else {}),
+                    "nv_index": side_nv_index(self.gpu_name(), self.all_gpus),
+                    "shared": self.shared(), "busy": self.inflight, "done": self.done,
+                    "last_at": self.last_at or None, "backend": self.built_backend() or None,
+                    "installed": self.installed(), "ffmpeg": bool(shutil.which("ffmpeg")),
+                    "models": {k: v["label"] for k, v in WHISPER_MODELS.items()},
+                    "hints": {k: v["hint"] + (f" · {v['size_mb']} MB, auf der GPU etwa {v['vram_mb'] / 1024:.1f} GB"
+                                              if v["size_mb"] else "") for k, v in WHISPER_MODELS.items()},
+                    "languages": dict(SPEECH_LANGUAGES), "devices": devices}
+
+    def set(self, body: dict) -> dict:
+        model = str(body.get("model") or "").strip()
+        device = str(body.get("device") or "cpu").strip()
+        language = str(body.get("language") or self.conf.get("language") or "auto").strip()
+        url = str(body.get("url") or "").strip()
+        gpu = "" if device == "cpu" else device.split(":", 1)[0]
+        if device != "cpu" and (gpu not in {g.name for g in self.all_gpus}
+                                or device not in (gpu, gpu + ":shared")):
+            return {"ok": False, "error": f"unbekanntes Gerät: {device}"}
+        if model and model not in WHISPER_MODELS:
+            return {"ok": False, "error": f"Modell: {', '.join(WHISPER_MODELS)}"}
+        if language not in SPEECH_LANGUAGES:
+            return {"ok": False, "error": f"Sprache: {', '.join(SPEECH_LANGUAGES)}"}
+        if model == "custom":
+            if not re.match(r"^https://[^\s/]+/\S+\.bin(\?\S*)?$", url):
+                return {"ok": False, "error": "Eigenes Modell: eine https-Adresse einer .bin-Datei (ggml für whisper.cpp)"}
+            url = url.replace("/blob/", "/resolve/")  # the Hugging Face page instead of the file
+        else:
+            url = ""
+        old = (self.reserved(), self.share_for(self.conf))
+        with self.lock:
+            self.conf = {"model": model, "device": device, "language": language, "url": url}
+        try:
+            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+            HOST_SPEECH.write_text(json.dumps(self.conf))
+        except OSError as e:
+            log(f"Spracherkennung: could not save ({e})")
+        log(f"Spracherkennung: {model or 'aus'}" + (f" auf {device}" if model else ""))
+        self.restart()
+        return {"ok": True, "reserve_changed": old != (self.reserved(), self.share_for(self.conf)), **self.status()}
+
+    # Process -----------------------------------------------------------------------
+
+    def restart(self) -> None:
+        import threading
+
+        self.stop()
+        if not self.conf["model"]:
+            self._set("off")
+            return
+        self._set("idle")
+        threading.Thread(target=self._run, args=(self.job,), daemon=True).start()
+
+    def stop(self) -> None:
+        with self.lock:
+            self.job += 1
+            proc, self.proc = self.proc, None
+        if proc and proc.poll() is None:
+            group = False
+            try:
+                group = os.getpgid(proc.pid) == proc.pid  # a build (own group), not the server
+            except OSError:
+                pass
+            try:
+                os.killpg(proc.pid, signal.SIGTERM) if group else proc.terminate()
+                proc.wait(timeout=15)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL) if group else proc.kill()
+                except OSError:
+                    pass
+
+    def _install(self, job: int) -> bool:
+        """Builds whisper-server (once) with build-whispercpp.sh from the source tree."""
+        script = PREFIX / "src" / "node" / "build-whispercpp.sh"
+        if not script.exists():
+            script = Path(__file__).resolve().parent / "build-whispercpp.sh"
+        envp = dict(os.environ)
+        try:
+            cb = read_conf().get("CUDA_BIN")
+            if cb:
+                envp["PATH"] = f"{cb}:{envp.get('PATH', '')}"
+        except Exception:  # noqa: BLE001 - not installed (dev)
+            pass
+        WHISPER_DIR.mkdir(parents=True, exist_ok=True)
+        logf = WHISPER_DIR.parent / "whispercpp-build.log"
+        self._set("building", progress="whisper.cpp wird gebaut (einmalig, mit CUDA 5 bis 15 Minuten)")
+        with open(logf, "w") as lf:
+            p = subprocess.Popen(["nice", "-n", "15", "bash", str(script), "--dest", str(WHISPER_DIR)],
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=envp,
+                                 start_new_session=True)
+            with self.lock:
+                self.proc = p
+            for line in p.stdout:
+                lf.write(line)
+                lf.flush()
+                if line.startswith("==>"):
+                    self.progress = line[4:].strip()
+                elif re.match(r"^\[\s*\d+%\]", line):
+                    self.progress = "Baue " + line.split("]")[0].strip("[ ") + " %"
+            rc = p.wait()
+        if job != self.job:
+            return False
+        if rc or not self.installed():
+            last = ""
+            try:
+                last = next((t for t in reversed(logf.read_text().splitlines()) if t.strip()), "")
+            except OSError:
+                pass
+            self._set("error", f"Bauen fehlgeschlagen (Code {rc}){': ' + last[:160] if last else ''}. Log: {logf}")
+            return False
+        return True
+
+    def _download(self, job: int) -> bool:
+        import urllib.request
+
+        url, path = self.model_file()
+        if path.exists() and path.stat().st_size > 0:
+            return True
+        path.parent.mkdir(parents=True, exist_ok=True)
+        part = path.with_name(path.name + ".part")
+        self._set("downloading", progress=f"{path.name} …")
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "MyrmidLM"})
+            with urllib.request.urlopen(req, timeout=60) as r, open(part, "wb") as f:
+                total, done, last = int(r.headers.get("Content-Length") or 0), 0, 0.0
+                free = shutil.disk_usage(path.parent).free
+                if total and total > free - (1 << 30):
+                    raise OSError(f"zu wenig Platz in {path.parent}: {total / 2**30:.1f} GB nötig, "
+                                  f"{free / 2**30:.1f} GB frei")
+                while job == self.job:
+                    chunk = r.read(1 << 20)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    done += len(chunk)
+                    if time.time() - last > 2:
+                        last = time.time()
+                        self.progress = (f"{path.name}: {done / 2**20:.0f} von {total / 2**20:.0f} MB"
+                                         if total else f"{path.name}: {done / 2**20:.0f} MB")
+            if job != self.job:
+                return False
+            if total and done != total:
+                raise OSError(f"unvollständig ({done} von {total} Bytes)")
+            with open(part, "rb") as f:
+                magic = f.read(4)
+            if magic not in (b"lmgg", b"ggml", b"GGUF"):  # an HTML page (login, wrong link) is no model
+                raise OSError("die Datei ist kein ggml-Modell für whisper.cpp (falscher Link?)")
+            part.rename(path)
+        except Exception as e:  # noqa: BLE001 - shown on the host card
+            if job == self.job:
+                self._set("error", f"Download {path.name}: {e} ({url})"[:400])
+            try:
+                part.unlink()
+            except OSError:
+                pass
+            return False
+        return True
+
+    def command(self, conf: dict) -> tuple[list, dict]:
+        envp = dict(os.environ)
+        _url, path = self.model_file(conf)
+        cmd = [str(WHISPER_DIR / "build" / "bin" / "whisper-server"), "--host", "127.0.0.1",
+               "--port", str(SPEECH_PORT), "-m", str(path), "-l", conf.get("language") or "auto",
+               "--inference-path", "/v1/audio/transcriptions"]
+        if shutil.which("ffmpeg"):
+            cmd.append("--convert")  # browsers send webm/ogg/mp3; whisper.cpp itself reads only wav
+        gpu = self.gpu_name(conf)
+        if gpu:
+            g = next((d for d in self.all_gpus if d.name == gpu), None)
+            idx = nvidia_index(g) if g is not None and gpu.upper().startswith("CUDA") else None
+            envp["CUDA_VISIBLE_DEVICES"] = str(idx if idx is not None else (re.sub(r"\D", "", gpu) or "0"))
+            envp["GGML_VK_VISIBLE_DEVICES"] = re.sub(r"\D", "", gpu) or "0"
+            cmd += ["-fa", "-t", "2"]
+        else:
+            cmd += ["-ng", "-t", str(SPEECH_CPU_THREADS)]
+            envp.update(CUDA_VISIBLE_DEVICES="", GGML_VK_VISIBLE_DEVICES="")
+        return cmd, envp
+
+    def _last_line(self) -> str:
+        for ln in reversed(self.tail or []):
+            part = _ANSI_RE.sub("", ln).strip()
+            if part:
+                return part[:240]
+        return ""
+
+    def _run(self, job: int) -> None:
+        import traceback
+
+        try:
+            self._run_engine(job)
+        except Exception as e:  # noqa: BLE001
+            log("Spracherkennung: " + "".join(traceback.format_exception(type(e), e, e.__traceback__))[-1500:])
+            if job == self.job:
+                self.started_at = 0
+                self._set("error", f"whisper-server ließ sich nicht starten: {type(e).__name__}: {e}"[:400])
+
+    def _healthy(self) -> bool:
+        import urllib.error
+        import urllib.request
+
+        for path in ("/health", "/"):
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{SPEECH_PORT}{path}", timeout=2) as r:
+                    if r.status == 200:
+                        return True
+            except urllib.error.HTTPError as e:
+                if e.code == 503:  # /health while the model loads
+                    return False
+            except Exception:  # noqa: BLE001 - not up yet
+                return False
+        return False
+
+    def _run_engine(self, job: int) -> None:
+        import threading
+
+        conf = dict(self.conf)
+        if not self.installed() and not self._install(job):
+            return
+        if self.gpu_name(conf) and self.built_backend() == "cpu" and _find_nvcc():
+            log("Spracherkennung: whisper.cpp was built for the CPU, a GPU is wanted and CUDA is there: rebuilding")
+            try:
+                (WHISPER_DIR / "backend").unlink()
+            except OSError:
+                pass
+            if not self._install(job):
+                return
+        if self.gpu_name(conf) and self.built_backend() == "cpu":
+            self._set("error", "whisper.cpp wurde ohne GPU-Unterstützung gebaut (kein CUDA-Toolkit): Gerät auf CPU "
+                               f"stellen oder das Toolkit installieren und {WHISPER_DIR} löschen, dann neu einschalten")
+            return
+        if not self._download(job) or job != self.job:
+            return
+        fails = 0
+        logf = WHISPER_DIR.parent / "whispercpp-server.log"
+        while job == self.job:
+            cmd, envp = self.command(conf)
+            self._set("starting")
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=envp,
+                                    cwd=str(WHISPER_DIR))  # --convert writes its temporary wav files here
+            with self.lock:
+                if job != self.job:
+                    proc.terminate()
+                    return
+                self.proc, self.tail = proc, []
+
+            def read(p=proc) -> None:
+                try:
+                    lf = open(logf, "a")
+                except OSError:
+                    lf = None
+                for line in p.stdout:
+                    self.tail = (self.tail + [line.rstrip()])[-80:]
+                    if lf:
+                        lf.write(line)
+                        lf.flush()
+                if lf:
+                    lf.close()
+            threading.Thread(target=read, daemon=True).start()
+            self.started_at = time.time()
+            ready = False
+            while job == self.job and proc.poll() is None and time.time() - self.started_at < SPEECH_START_LIMIT_S:
+                if self._healthy():
+                    self.started_at = 0
+                    self._set("ready", progress="" if shutil.which("ffmpeg") else
+                              "ffmpeg fehlt: nur WAV-Dateien werden verstanden (sudo apt install ffmpeg)")
+                    fails, ready = 0, True
+                    break
+                time.sleep(1)
+            self.started_at = 0
+            if not ready and proc.poll() is None and job == self.job:
+                last = self._last_line()
+                proc.terminate()
+                self._set("error", f"whisper-server hat nach {SPEECH_START_LIMIT_S // 60} Min. nicht geantwortet"
+                                   f"{': ' + last if last else ''}. Log: {logf}")
+                return
+            proc.wait()
+            if job != self.job:
+                return
+            fails += 1
+            time.sleep(0.3)
+            why = ImageService.cause(self.tail)
+            oom = re.search(r"out of memory|cudaMalloc|failed to allocate", why, re.I)
+            self._set("error", f"whisper-server beendet (Code {proc.returncode}){': ' + why[:240] if why else ''}"
+                               + (". Zu wenig Grafikspeicher: kleineres Modell, „allein“ oder die CPU wählen"
+                                  if oom else "") + f". Log: {logf}")
+            time.sleep(min(300, 10 * fails))
+
+
 class HostNode:
     """The host on one PC: one HostAgent over all GPUs (layout "split"), or
     one per dedicated GPU ("per_gpu"), switched from the master's dashboard.
@@ -9401,10 +9840,11 @@ class HostNode:
         self.embed = EmbedService(args, key, [d for d in usable_gpus(self.devices, include_reserved=True)
                                               if d.type == "gpu"])
         self.image = ImageService(args, key, self.embed.all_gpus)
+        self.speech = SpeechService(args, key, self.embed.all_gpus)
         RESERVED_GPUS.clear()
-        RESERVED_GPUS.update(self.embed.reserved() | self.image.reserved())
+        RESERVED_GPUS.update(self.side_reserved())
         if RESERVED_GPUS:
-            log(f"Host: {', '.join(sorted(RESERVED_GPUS))} bleibt Embeddings/Bildern vorbehalten")
+            log(f"Host: {', '.join(sorted(RESERVED_GPUS))} bleibt Embeddings/Bildern/Spracherkennung vorbehalten")
         self.gpus = [d for d in usable_gpus(self.devices) if d.type == "gpu"]
         self.stats = SystemStats(self.devices)
         self.get_routes: dict = {}
@@ -9505,9 +9945,11 @@ class HostNode:
                               f"{prefix}/sleep": a.sleep, f"{prefix}/strata": a.strata})
         posts.update({"/layout": self.set_layout, "/role": lambda body: request_role(str(body.get("role") or "")),
                       "/update": request_update, "/embed": self.set_embed, "/image": self.set_image,
+                      "/speech": self.set_speech,
                       "/power": request_gpu_power})
         gets["/embed"] = self.embed.status
         gets["/image"] = self.image.status
+        gets["/speech"] = self.speech.status
         # the handler holds these dicts: change them in place
         self.get_routes.clear()
         self.get_routes.update(gets)
@@ -9528,6 +9970,16 @@ class HostNode:
             self.embed.restart()
         if self.image.conf["model"]:
             self.image.restart()
+        if self.speech.conf["model"]:
+            self.speech.restart()
+
+    def side_reserved(self) -> set:
+        """GPUs a side model has to itself (the big models leave them out)."""
+        return self.embed.reserved() | self.image.reserved() | self.speech.reserved()
+
+    def set_speech(self, body: dict) -> dict:
+        """Speech recognition (Whisper) on/off, its model and device (dashboard)."""
+        return self._set_side(self.speech, body)
 
     def set_embed(self, body: dict) -> dict:
         """Embedding model on/off and its device (dashboard)."""
@@ -9557,7 +10009,7 @@ class HostNode:
                     a.close()
                 with self.lock:
                     RESERVED_GPUS.clear()
-                    RESERVED_GPUS.update(self.embed.reserved() | self.image.reserved())
+                    RESERVED_GPUS.update(self.side_reserved())
                     self.gpus = [d for d in usable_gpus(probe(bench=False)) if d.type == "gpu"]
                     if (self.layout in ("per_gpu", "groups") and len(self.gpus) < 2) or \
                             (self.layout == "groups" and self.check_groups(self.groups)):
@@ -9683,6 +10135,8 @@ class HostNode:
         """The llama-server for a request on the API port, and the path for it."""
         if path == "/embed" or path.startswith("/embed/"):
             return (EMBED_PORT if self.embed.state == "ready" else None), path[len("/embed"):] or "/"
+        if path == "/speech" or path.startswith("/speech/"):
+            return (SPEECH_PORT if self.speech.state == "ready" else None), path[len("/speech"):] or "/"
         if path == "/image" or path.startswith("/image/"):
             ok = self.image.state == "ready" and self.image.conf["engine"] == "sdcpp"
             return (IMAGE_PORT if ok else None), path[len("/image"):] or "/"
@@ -9703,6 +10157,7 @@ class HostNode:
             a.close()
         self.embed.stop()
         self.image.stop()
+        self.speech.stop()
 
 
 def _host_wait_for_master(args) -> None:
@@ -9996,7 +10451,7 @@ def _host_proxy_handler(node: HostNode):
             pass
 
         def _pass(self, method: str) -> None:
-            side = self.path.startswith(("/image", "/comfy"))  # sd-server and ComfyUI have no key of their own
+            side = self.path.startswith(("/image", "/comfy", "/speech"))  # these engines have no key of their own
             if side and not hmac_eq(_given_key(self), node.key):
                 return _send_json(self, 401, {"error": {"message": "invalid api key"}})
             port, path = node.backend_port(self.path)
@@ -10022,8 +10477,11 @@ def _host_proxy_handler(node: HostNode):
                        if k.lower() in ("content-type", "accept", "authorization")
                        or (side and k.lower() in PASS_HEADERS)}
             making = method == "POST" and self.path.startswith("/image/")  # sd-server makes the image while we wait
+            hearing = method == "POST" and self.path.startswith("/speech/")
             if making:
                 node.image.begin()
+            if hearing:
+                node.speech.begin()
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=900)
             try:
                 try:
@@ -10057,6 +10515,8 @@ def _host_proxy_handler(node: HostNode):
                 conn.close()
                 if making:
                     node.image.end()
+                if hearing:
+                    node.speech.end()
 
         def do_GET(self):
             self._pass("GET")
@@ -10879,6 +11339,20 @@ class Router:
         with self.lock:
             self.imagers = list(imagers)
 
+    def set_hearers(self, hearers: list[dict]) -> None:
+        with self.lock:
+            self.hearers = list(hearers)
+
+    def pick_hearer(self) -> Optional[dict]:
+        """A host with speech recognition: the one with the fewest requests in work, GPU before CPU."""
+        with self.lock:
+            hs = list(getattr(self, "hearers", []) or [])
+            if not hs:
+                return None
+            self.hear_next = (getattr(self, "hear_next", 0) + 1) % len(hs)
+            order = hs[self.hear_next:] + hs[:self.hear_next]
+            return min(order, key=lambda e: (e.get("busy") or 0, e.get("device") == "cpu"))
+
     def pick_comfy(self) -> Optional[dict]:
         with self.lock:
             return next((e for e in self.imagers if e.get("engine") == "comfyui"), None)
@@ -11663,6 +12137,8 @@ class Router:
                 n = int(self.headers.get("Content-Length") or 0)
                 raw = self.rfile.read(n) if n else b""
                 path = self.path.split("?", 1)[0]
+                if path.rstrip("/") in ("/v1/audio/transcriptions", "/audio/transcriptions"):
+                    return self._hear(raw, getattr(self, "key_id", "") or "")  # multipart audio, no JSON
                 body = {}
                 try:
                     body = json.loads(raw) if raw else {}
@@ -11770,6 +12246,56 @@ class Router:
                         return self._json(502, {"error": {"message": f"Bildmodell auf {e['where']} nicht "
                                                                      f"erreichbar: {err}", "type": "server_error"}})
                     finally:
+                        conn.close()
+                    self.send_response(resp.status)
+                    self.send_header("Content-Type", resp.getheader("Content-Type") or "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+
+            def _hear(self, raw: bytes, kid: str = "") -> None:
+                """/v1/audio/transcriptions: the multipart upload as it came to a host's whisper-server."""
+                tried = 0
+                while True:
+                    e = router.pick_hearer()
+                    if not e:
+                        return self._json(503, {"error": {
+                            "message": "Keine Spracherkennung im Cluster. Im MyrmidLM-Dashboard bei einem Host unter "
+                                       "„Spracherkennung“ ein Whisper-Modell einschalten (z. B. large-v3-turbo).",
+                            "type": "server_error", "code": "no_speech_model"}})
+                    u = urlsplit(e["base"])
+                    conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=900)
+                    with router.lock:
+                        router.active_seq += 1
+                        aid = router.active_seq
+                        router.active[aid] = {
+                            "id": aid, "t": time.time(), "where": e["where"], "model": f"Whisper {e.get('model')}",
+                            "role": "speech", "reason": "Spracherkennung", "stream": False, "first": 0.0,
+                            "out_bytes": 0, "client": client_name(self.headers.get("User-Agent") or ""),
+                            "ip": client_ip(self), "path": "/v1/audio/transcriptions",
+                            "key": "Admin" if kid == "admin" else (router.keys.get(kid) or {}).get("name") or ""}
+                        router.active_conn[aid] = conn
+                    e["busy"] = (e.get("busy") or 0) + 1  # until the next host scan says otherwise
+                    try:
+                        conn.request("POST", u.path.rstrip("/") + "/v1/audio/transcriptions", body=raw, headers={
+                            "Content-Type": self.headers.get("Content-Type") or "multipart/form-data",
+                            **({"Authorization": f"Bearer {e['key']}"} if e.get("key") else {})})
+                        resp = conn.getresponse()
+                        data = resp.read()
+                    except OSError as err:
+                        cancelled = (router.active.get(aid) or {}).get("cancelled")
+                        tried += 1
+                        if not cancelled and tried < len(getattr(router, "hearers", []) or []):
+                            continue
+                        if cancelled:
+                            return self._json(499, {"error": {"message": "abgebrochen", "type": "cancelled"}})
+                        return self._json(502, {"error": {"message": f"Spracherkennung auf {e['where']} nicht "
+                                                                     f"erreichbar: {err}", "type": "server_error"}})
+                    finally:
+                        e["busy"] = max(0, (e.get("busy") or 1) - 1)
+                        router.active.pop(aid, None)
+                        router.active_conn.pop(aid, None)
                         conn.close()
                     self.send_response(resp.status)
                     self.send_header("Content-Type", resp.getheader("Content-Type") or "application/json")
@@ -12460,9 +12986,18 @@ class HostManager:
                                             + ("/comfy" if engine == "comfyui" else "/image"),
                                     "key": self.key, "where": h["name"], "model": im.get("model"),
                                     "engine": engine})
+            hearers = []
+            for hid, h in self.hosts.items():
+                st = h.get("status") or {}
+                sp = st.get("speech") or {}
+                if sp.get("state") == "ready" and not h.get("asleep") and not h.get("error") and not self.in_maint(hid):
+                    hearers.append({"base": f"http://{h['addr']}:{st.get('api_port', HOST_API_PORT)}/speech",
+                                    "key": self.key, "where": h["name"], "model": sp.get("model"),
+                                    "device": sp.get("device") or "cpu", "busy": sp.get("busy") or 0})
         self.router.set_hosts(backends)
         self.router.set_embedders(embedders)
         self.router.set_imagers(imagers)
+        self.router.set_hearers(hearers)
 
     # Sleep and wake ------------------------------------------------------------
 
@@ -12638,7 +13173,7 @@ class HostManager:
             self.save()
             self.rescan, self.last_scan = True, 0
             return self.info()
-        for kind, label in (("embed", "Embeddings"), ("image", "Bilder")):
+        for kind, label in (("embed", "Embeddings"), ("image", "Bilder"), ("speech", "Spracherkennung")):
             if kind not in body:
                 continue
             h = dict(self.hosts[hid], path="")  # the PC's first host answers for its side models
@@ -12646,7 +13181,8 @@ class HostManager:
             try:
                 res = self._call(h, "/" + kind, {"model": str(em.get("model") or ""),
                                                  "device": str(em.get("device") or "cpu"),
-                                                 **({"engine": str(em["engine"])} if em.get("engine") else {})},
+                                                 **{k: str(em[k]) for k in ("engine", "language", "url")
+                                                    if em.get(k)}},
                                  timeout=15)
             except Exception as e:  # noqa: BLE001
                 return {**self.info(), "error": f"{label}: {e}"}
@@ -12729,7 +13265,7 @@ class HostManager:
                                                        "estimate_tps", "progress", "models", "stats", "layout",
                                                        "gpus", "layout_owner", "slot", "gpu", "switching", "tune_job", "tuned", "groups", "group", "nv_index",
                                                        "note", "snapshots", "rollback", "engine", "strata", "strata_install", "maya", "maya_install", "polystrata", "polystrata_install", "ninfer", "ninfer_install", "vllm", "vllm_install", "spec_info",
-                                                       "embed", "image", "power", "ext_progress",
+                                                       "embed", "image", "speech", "power", "ext_progress",
                                                        "nvidia_error")},
                               "busy": (st.get("metrics") or {}).get("requests_processing"),
                               "waiting": (st.get("metrics") or {}).get("requests_deferred")})
