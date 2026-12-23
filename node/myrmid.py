@@ -39,6 +39,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -3861,10 +3862,92 @@ def _start_http(host: str, port: int, handler_cls) -> Optional[object]:
     return srv
 
 
+AUDIT_FILE = CONFIG_DIR / "audit.jsonl"
+AUDIT_MAX_BYTES = 4 * 2**20  # then audit.jsonl.1 (the one before) and a new file: two files, about 8 MiB
+AUDIT_READONLY = {"/api/requests", "/api/audit"}  # POST routes that only read: not written down
+AUDIT_SECRET = re.compile(r"(^|_)(pass(word)?|passwort|pw|pin|secret|token|api_?key|cluster_?key|cookie|auth(orization)?|credentials?)$", re.I)
+AUDIT_WHAT = {"/api/keys": "Zugänge", "/api/model": "Modell", "/api/ctx": "Kontext", "/api/tune": "Feineinstellung",
+              "/api/master": "Master", "/api/update": "Update", "/api/hosts": "Hosts", "/api/router": "Router",
+              "/api/rebalance": "Verteilung", "/api/role": "Rolle", "/api/wake": "Aufwecken", "/api/bench": "Test",
+              "/api/cancel": "Anfrage abbrechen"}
+_AUDIT_LOCK = threading.Lock()
+
+
+def _audit_clean(v, depth: int = 0):
+    """A request body for the record: secrets out (fields named like one, values that look like a key),
+    long text cut, at most a few levels and items."""
+    if depth > 3:
+        return "…"
+    if isinstance(v, dict):
+        out = {}
+        for k, x in list(v.items())[:40]:
+            k = str(k)
+            if k.startswith("_"):
+                continue
+            out[k] = "***" if AUDIT_SECRET.search(k) else _audit_clean(x, depth + 1)
+        return out
+    if isinstance(v, list):
+        return [_audit_clean(x, depth + 1) for x in v[:30]] + (["…"] if len(v) > 30 else [])
+    if isinstance(v, str):
+        if re.match(r"^(myr-|hf_|sk-|Bearer )", v) or (len(v) >= 32 and re.fullmatch(r"[A-Za-z0-9_\-]{32,}", v)):
+            return "***"
+        return v if len(v) <= 200 else v[:200] + "…"
+    return v
+
+
+def audit_write(path: str, body: dict, ip: str, agent: str, res) -> None:
+    """One line in the master's change record: when, from where (IP, name, browser), what (route, action,
+    body without secrets) and how it ended. Never stops the request it records."""
+    err = ""
+    if isinstance(res, dict):
+        err = str(res.get("error") or ("" if res.get("ok", True) is not False else res.get("message") or "fehlgeschlagen"))
+    e = {"t": int(time.time()), "ip": ip, "host": client_host(ip) if ip else "", "agent": (agent or "")[:120],
+         "path": path, "what": AUDIT_WHAT.get(path, path.rsplit("/", 1)[-1]),
+         "action": str(body.get("action") or body.get("act") or "")[:40], "body": _audit_clean(body),
+         "ok": not err, "error": err[:300]}
+    line = json.dumps(e, ensure_ascii=False)
+    try:
+        with _AUDIT_LOCK:
+            AUDIT_FILE.parent.mkdir(parents=True, exist_ok=True)
+            if AUDIT_FILE.exists() and AUDIT_FILE.stat().st_size > AUDIT_MAX_BYTES:
+                os.replace(AUDIT_FILE, AUDIT_FILE.with_suffix(".jsonl.1"))
+            with open(AUDIT_FILE, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+            os.chmod(AUDIT_FILE, 0o600)
+    except OSError as ex:
+        log(f"Änderungsprotokoll: {ex}")
+
+
+def audit_read(body: dict) -> dict:
+    """The newest entries (both files), filtered by a text: for the dashboard."""
+    try:
+        limit = max(1, min(int(body.get("limit") or 300), 2000))
+    except (TypeError, ValueError):
+        limit = 300
+    q = [w for w in str(body.get("q") or "").lower().split() if w]
+    out = []
+    for f in (AUDIT_FILE, AUDIT_FILE.with_suffix(".jsonl.1")):
+        try:
+            lines = f.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for line in reversed(lines):
+            if q and not all(w in line.lower() for w in q):
+                continue
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                continue
+            if len(out) >= limit:
+                return {"entries": out, "more": True}
+    return {"entries": out, "more": False}
+
+
 def _json_handler(get_routes: dict, post_routes: Optional[dict] = None, key: str = "",
-                  public: tuple = (), streams: Optional[dict] = None):
+                  public: tuple = (), streams: Optional[dict] = None, audit=None):
     """streams: POST paths whose function writes the answer itself
-    (fn(handler, raw_body)), e.g. a streamed chat answer."""
+    (fn(handler, raw_body)), e.g. a streamed chat answer. audit: fn(path, body, ip, agent, result) for
+    every POST that changes something (the master's change record)."""
     from http.server import BaseHTTPRequestHandler
 
     class H(BaseHTTPRequestHandler):
@@ -3907,7 +3990,20 @@ def _json_handler(get_routes: dict, post_routes: Optional[dict] = None, key: str
                 body = body if isinstance(body, dict) else {}
                 if path.endswith("/pair"):  # pairing checks who asks
                     body["_client"] = self.client_address[0]
-                res = fn(body)
+                shown = dict(body) if audit and path not in AUDIT_READONLY \
+                    and str(body.get("action") or "") not in ("get", "list", "status", "info") else None
+                try:
+                    res = fn(body)
+                except Exception as ex:
+                    if shown is not None:
+                        audit(path, shown, self.client_address[0], self.headers.get("User-Agent", ""),
+                              {"error": f"{type(ex).__name__}: {ex}"})
+                    raise
+                if shown is not None:
+                    try:
+                        audit(path, shown, self.client_address[0], self.headers.get("User-Agent", ""), res)
+                    except Exception as ex:  # noqa: BLE001 - the record never breaks the dashboard
+                        log(f"Änderungsprotokoll: {ex}")
             else:
                 res = fn()
             if isinstance(res, tuple):
@@ -4330,8 +4426,10 @@ class Dashboard:
                                  "/api/hosts": self.hosts.api if self.hosts else (lambda b: {"error": "no hosts"}),
                                  "/api/keys": lambda b: self.router.keys_api(b) if self.router else {"error": "kein Router"},
                                  "/api/cancel": lambda b: self.router.cancel(b) if self.router else {"ok": False},
-                                 "/api/requests": lambda b: self.router.requests_all() if self.router else {"requests": []}},
-                                key=self.sp.key, public=("/",), streams={"/api/chat": self.chat})
+                                 "/api/requests": lambda b: self.router.requests_all() if self.router else {"requests": []},
+                                 "/api/audit": audit_read,
+                                 "/api/guard": lambda b: self.router.guard.api(b, self.router.keys) if self.router else {"error": "kein Router"}},
+                                key=self.sp.key, public=("/",), streams={"/api/chat": self.chat}, audit=audit_write)
         if not _start_http(self.args.host, self.args.dashboard_port, handler):
             return None
         threading.Thread(target=self.loop, daemon=True).start()
@@ -10971,6 +11069,167 @@ class Embedder:
         return [self.cache[t] for t in texts]
 
 
+GUARD_FILE = CONFIG_DIR / "guard.json"
+GUARD_MODES = ("off", "report", "mask", "block")
+GUARD_MODE_DE = {"off": "aus", "report": "nur melden", "mask": "maskieren", "block": "maskieren und sperren"}
+
+
+class Guard:
+    """The check hook: before a chat request goes to a model, its text goes to a check service (e.g. Formica's
+    Presidio guard) by the "Myrmid-Prüfhaken v1" protocol:
+
+        POST <url>  {"version": 1, "mode": "report|mask|block", "texts": ["…", …], "key": "<key name>"}
+        answer      {"texts": ["…", …] (masked, same order; optional), "findings": [{"type": "IBAN", "count": 2}],
+                     "block": false, "reason": ""}
+
+    The mode is set for all requests and per API key. "mask" sends the masked texts on to the model, "block"
+    also refuses a request the service marks as block (e.g. a prompt injection). Which texts: only what came
+    after the model's last answer (default) or the whole conversation. If the service doesn't answer:
+    let the request through (default) or refuse it."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.conf = {"url": "", "mode": "off", "admin": "off", "fail": "open", "scope": "new", "timeout_s": 8,
+                     "token": "", "keys": {}}
+        try:
+            got = json.loads(GUARD_FILE.read_text())
+            if isinstance(got, dict):
+                self.conf.update({k: v for k, v in got.items() if k in self.conf})
+        except (OSError, ValueError):
+            pass
+        self.last = {"t": 0, "ok": None, "error": ""}
+
+    def mode_for(self, kid: str) -> str:
+        c = self.conf
+        if not c.get("url"):
+            return "off"
+        if kid == "admin" or not kid:
+            m = c.get("admin") or "off"
+        else:
+            m = (c.get("keys") or {}).get(kid) or c.get("mode") or "off"
+        return m if m in GUARD_MODES else "off"
+
+    @staticmethod
+    def _slots(body: dict, scope: str) -> list:
+        """Where the texts are: (container, key) pairs, so masked text goes back to the same place."""
+        out = []
+        msgs = body.get("messages")
+        if isinstance(msgs, list):
+            start = 0
+            if scope != "all":  # only what came after the model's last answer: the new input
+                for i in range(len(msgs) - 1, -1, -1):
+                    if isinstance(msgs[i], dict) and msgs[i].get("role") == "assistant":
+                        start = i + 1
+                        break
+            for m in msgs[start:]:
+                if not isinstance(m, dict) or m.get("role") == "assistant":
+                    continue
+                c = m.get("content")
+                if isinstance(c, str) and c.strip():
+                    out.append((m, "content"))
+                elif isinstance(c, list):
+                    out.extend((part, "text") for part in c
+                               if isinstance(part, dict) and part.get("type") in ("text", "input_text")
+                               and isinstance(part.get("text"), str) and part["text"].strip())
+        elif isinstance(body.get("prompt"), str) and body["prompt"].strip():
+            out.append((body, "prompt"))
+        return out
+
+    def check(self, kid: str, key_name: str, body: dict, mode: str = "") -> tuple[Optional[bytes], str, str]:
+        """(new raw body or None, why refused or "", note for the monitor)."""
+        mode = mode or self.mode_for(kid)
+        if mode == "off":
+            return None, "", ""
+        c = self.conf
+        slots = self._slots(body, c.get("scope") or "new")
+        if not slots:
+            return None, "", ""
+        req = {"version": 1, "mode": mode, "texts": [box[k] for box, k in slots], "key": key_name or kid}
+        headers = {"Content-Type": "application/json"}
+        if c.get("token"):
+            headers["Authorization"] = "Bearer " + str(c["token"])
+        try:
+            r = urllib.request.Request(str(c["url"]), json.dumps(req).encode(), headers)
+            with urllib.request.urlopen(r, timeout=float(c.get("timeout_s") or 8)) as resp:
+                ans = json.loads(resp.read() or b"{}")
+            self.last = {"t": int(time.time()), "ok": True, "error": ""}
+        except (OSError, ValueError) as e:
+            self.last = {"t": int(time.time()), "ok": False, "error": str(e)[:200]}
+            if c.get("fail") == "closed":
+                return None, "Die Datenschutz-Prüfung ist gerade nicht erreichbar; die Anfrage wurde nicht gesendet.", \
+                    "Prüfung nicht erreichbar, gesperrt"
+            return None, "", "Prüfung nicht erreichbar, durchgelassen"
+        finds = [f for f in (ans.get("findings") or []) if isinstance(f, dict)]
+        total = sum(int(f.get("count") or 1) for f in finds)
+        kinds = ", ".join(sorted({str(f.get("type") or "?") for f in finds}))[:120]
+        if ans.get("block") and mode == "block":
+            why = str(ans.get("reason") or "von der Prüfung gesperrt")[:200]
+            return None, f"Anfrage gesperrt: {why}", f"Prüfung: gesperrt ({why})"
+        note = ""
+        if ans.get("block"):
+            note = f"Prüfung: würde sperren ({str(ans.get('reason') or '')[:80]})"
+        new = None
+        texts = ans.get("texts")
+        if mode in ("mask", "block") and isinstance(texts, list) and len(texts) == len(slots) and total:
+            for (box, k), t in zip(slots, texts):
+                if isinstance(t, str):
+                    box[k] = t
+            new = json.dumps(body, ensure_ascii=False).encode()
+            note = note or f"Prüfung: {total} maskiert ({kinds})"
+        elif total:
+            note = note or f"Prüfung: {total} gefunden ({kinds})"
+        return new, "", note
+
+    def api(self, body: dict, keys: dict) -> dict:
+        act = str(body.get("action") or "get")
+        with self.lock:
+            if act == "set":
+                c = dict(self.conf)
+                url = str(body.get("url") or "").strip()
+                if url and not re.match(r"^https?://[^\s]+$", url):
+                    return {"error": "Adresse mit http:// oder https:// angeben"}
+                c["url"] = url
+                for f, allowed in (("mode", GUARD_MODES), ("admin", GUARD_MODES), ("fail", ("open", "closed")),
+                                   ("scope", ("new", "all"))):
+                    v = str(body.get(f) or c.get(f))
+                    if v not in allowed:
+                        return {"error": f"ungültiger Wert für {f}"}
+                    c[f] = v
+                try:
+                    c["timeout_s"] = max(1, min(int(body.get("timeout_s") or c.get("timeout_s") or 8), 60))
+                except (TypeError, ValueError):
+                    return {"error": "Zeitlimit in Sekunden"}
+                if "token" in body and body.get("token") != "***":
+                    c["token"] = str(body.get("token") or "")[:300]
+                ks = {}
+                for kid, m in (body.get("keys") or {}).items():
+                    if kid in keys and m in GUARD_MODES:
+                        ks[kid] = m
+                c["keys"] = ks
+                try:
+                    GUARD_FILE.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = GUARD_FILE.with_suffix(".tmp")
+                    tmp.write_text(json.dumps(c, indent=2, ensure_ascii=False))
+                    os.chmod(tmp, 0o600)
+                    os.replace(tmp, GUARD_FILE)
+                except OSError as e:
+                    return {"error": f"nicht gespeichert: {e}"}
+                self.conf = c
+                log(f"Prüfhaken: {c['url'] or 'aus'}, Standard {c['mode']}")
+        if act == "test":
+            if not self.conf.get("url"):
+                return {"ok": False, "error": "erst eine Adresse speichern"}
+            sample = {"messages": [{"role": "user", "content": str(body.get("text") or
+                      "Bitte überweise 500 € an Max Mustermann, IBAN DE89 3704 0044 0532 0130 00, max@example.com")[:4000]}]}
+            new, why, note = self.check("admin", "Test", sample, mode="mask")
+            return {"ok": self.last.get("ok") is True, "note": note or "nichts gefunden",
+                    "error": why or self.last.get("error") or "", "masked": sample["messages"][0]["content"]}
+        c = dict(self.conf)
+        c["token"] = "***" if c.get("token") else ""
+        return {"conf": c, "last": self.last, "modes": GUARD_MODE_DE,
+                "keys": [{"id": kid, "name": k.get("name") or kid} for kid, k in keys.items()]}
+
+
 class Router:
     """One endpoint in front of every model: the master's own (big, and the
     optional fast one) and those the hosts load. Requests go by model name
@@ -11037,6 +11296,7 @@ class Router:
             pass
         self.key_index = {k["hash"]: kid for kid, k in self.keys.items() if k.get("hash")}
         self.key_inflight: dict[str, int] = {}  # running requests per own key (its "parallel" limit)
+        self.guard = Guard()
         self.hit_lookup = None  # callback(where, t) -> (hit_rate, pcie_share): Strata's expert cache for a request
 
     # API keys ------------------------------------------------------------------
@@ -12265,6 +12525,22 @@ class Router:
                                                        else "permission_error", "code": "myrmid_key_limit"}})
                 if gated is not backend:
                     reason += f", Key erlaubt {backend.group or backend.label} nicht"
+                if isinstance(body, dict) and path.rstrip("/") in ("/v1/chat/completions", "/chat/completions",
+                                                                   "/v1/completions", "/completions", "/completion"):
+                    try:
+                        new_raw, refused, gnote = router.guard.check(
+                            kid, (router.keys.get(kid) or {}).get("name") or "", body)
+                    except Exception as e:  # noqa: BLE001 - a broken check service must not break serving
+                        new_raw, refused, gnote = None, "", f"Prüfung fehlerhaft: {e}"
+                    if gnote:
+                        reason += ", " + gnote
+                    if refused:
+                        if kid and kid != "admin":
+                            router.key_done(kid)
+                        return self._json(400, {"error": {"message": refused, "type": "invalid_request_error",
+                                                          "code": "myrmid_guard"}})
+                    if new_raw is not None:
+                        raw = new_raw
                 try:
                     if self._forward(gated, "POST", raw, reason, fallback=True) is False:
                         alt = router.instead_of(gated, body if isinstance(body, dict) else None)

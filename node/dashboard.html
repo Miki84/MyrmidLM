@@ -209,6 +209,10 @@
   #k-new label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
   #k-new input { font: inherit; font-size: 14px; padding: 8px 10px; border-radius: 9px; border: 1px solid var(--line); background: var(--surface); color: var(--text); min-width: 240px; }
   #k-new label.wide input { min-width: 320px; }
+  #gd-form, #gd-keys { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; }
+  #gd-form label, #gd-keys label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+  #gd-form input, #gd-form select, #gd-keys select { font: inherit; font-size: 14px; padding: 7px 9px; border-radius: 9px; border: 1px solid var(--line); background: var(--surface); color: var(--text); }
+  #gd-form label.wide input { min-width: 320px; }
   .k-new-key { margin-top: 12px; padding: 12px 14px; border: 1px solid var(--good); border-radius: 10px; }
   .k-new-key code { font-size: 14px; word-break: break-all; user-select: all; }
   #app:not(.help) > #help { display: none; }
@@ -901,6 +905,28 @@ sudo timedatectl set-timezone Europe/Berlin</pre>
     </div>
     <div class="panel" style="margin-top:14px"><div style="overflow-x:auto"><table class="req keys-tab"><thead><tr><th>Name</th><th>Key</th><th>Status</th><th>Zuletzt</th><th class="num">Heute</th><th class="num">7 Tage</th><th class="num">30 Tage</th><th class="num">Gesamt</th></tr></thead><tbody id="k-list"><tr><td colspan="8" class="muted">lädt …</td></tr></tbody></table></div>
       <div class="muted" style="font-size:12px;margin-top:8px">Je Zeitraum: Anfragen, darunter gelesene / geschriebene Token (Maus darüber: mit Cache-Anteil und Rechenzeit). Ein Klick auf eine Zeile zeigt die Modelle der letzten 30 Tage. Anfragen mit dem Admin-Key zählen hier nicht; im Monitor steht bei jeder Anfrage, mit welchem Key sie kam.</div></div>
+    <div class="panel" style="margin-top:14px">
+      <h3 style="margin:0">Prüfhaken (Datenschutz und Guardrails)</h3>
+      <div class="muted" style="font-size:12px;margin:6px 0 10px">Vor jeder Chat-Anfrage geht der neue Text an einen Prüfdienst, zum Beispiel den Presidio-Dienst aus Formica. Er findet personenbezogene Daten (IBAN, E-Mail, Namen …) und Prompt-Injections. „maskieren“ ersetzt Gefundenes, bevor das Modell es sieht; „maskieren und sperren“ lehnt zusätzlich Anfragen ab, die der Dienst sperrt. Im Monitor steht bei der Anfrage, was gefunden wurde, nie der Inhalt.</div>
+      <form id="gd-form" class="kv" autocomplete="off" style="align-items:end">
+        <label class="wide">Adresse des Prüfdienstes<input name="url" placeholder="http://formica:8095/check (leer: aus)"></label>
+        <label>Token<input name="token" type="password" placeholder="optional"></label>
+        <label>Standard für Keys<select name="mode"></select></label>
+        <label>Admin-Key<select name="admin"></select></label>
+        <label>Geprüft wird<select name="scope"><option value="new">nur der neue Text</option><option value="all">das ganze Gespräch</option></select></label>
+        <label>Dienst nicht erreichbar<select name="fail"><option value="open">durchlassen</option><option value="closed">Anfrage ablehnen</option></select></label>
+        <label>Zeitlimit s<input name="timeout_s" type="number" min="1" max="60" style="width:5em"></label>
+      </form>
+      <div id="gd-keys" class="kv" style="margin-top:8px"></div>
+      <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;align-items:center"><button class="btn" type="button" id="gd-save">Speichern</button><button class="btn quiet" type="button" id="gd-test">Prüfdienst testen</button><span class="note" id="gd-msg"></span></div>
+    </div>
+    <div class="panel" style="margin-top:14px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap"><h3 style="margin:0">Änderungsprotokoll</h3>
+        <span class="mf" style="margin:0"><input type="search" id="au-q" placeholder="Suchen (Bereich, Rechner, Key-Name …)" style="min-width:16em"><button class="btn quiet small" type="button" id="au-reload">Neu laden</button><button class="btn quiet small" type="button" id="au-csv">CSV</button></span></div>
+      <div class="muted" style="font-size:12px;margin:6px 0 8px">Jede Änderung über das Dashboard oder die API des Masters: Keys, Modelle, Kontext, Kartenrollen, Leistungsgrenzen, Updates, Hosts. Mit Rechner, Zeit und Ergebnis; Passwörter, Tokens und Keys stehen nicht darin. Gespeichert auf dem Master (<code>/etc/myrmid/audit.jsonl</code>, zwei Dateien zu je 4 MB).</div>
+      <div style="overflow-x:auto"><table class="req"><thead><tr><th>Zeit</th><th>Von</th><th>Bereich</th><th>Aktion</th><th>Einzelheiten</th><th>Ergebnis</th></tr></thead><tbody id="au-list"><tr><td colspan="6" class="muted">lädt …</td></tr></tbody></table></div>
+      <div class="muted" style="font-size:12px;margin-top:6px" id="au-more"></div>
+    </div>
   </section>
   <section id="rig" aria-label="Rig live: alle GPUs">
     <div class="rig-top"><div><div class="rig-title">Cluster <em>live</em></div><div class="muted" style="font-size:12px" id="rig-stand">–</div></div>
@@ -2630,7 +2656,7 @@ function showTab(tab) {
   $("tab-keys").setAttribute("aria-selected", String(tab === "keys"));
   $("app").classList.toggle("stats", tab === "stats");
   $("tab-stats").setAttribute("aria-selected", String(tab === "stats"));
-  if (tab === "keys") keysFetch();
+  if (tab === "keys") { keysFetch(); auFetch(); gdFetch(); }
   if (tab === "stats") stFetch();
   const hash = { mon: "#monitor", rig: "#rig", help: "#hilfe", keys: "#zugaenge", stats: "#statistik" }[tab] || "";
   if (tab === "help") helpPrepare();
@@ -2739,6 +2765,68 @@ function limForm(k, names) {
     <label>Gültig bis<input name="expires" type="date" value="${esc(l.expires || "")}"></label>
     <button class="btn small" type="submit">Speichern</button><button class="btn quiet small" type="button" data-lim-close>Schließen</button></div></form>`;
 }
+const gdState = { data: null };
+function gdRender() {
+  const d = gdState.data; if (!d) return;
+  const f = $("gd-form"), c = d.conf || {};
+  const opts = (sel) => Object.entries(d.modes || {}).map(([k, v]) => `<option value="${k}"${k === sel ? " selected" : ""}>${esc(v)}</option>`).join("");
+  if (!f.contains(document.activeElement)) {
+    f.url.value = c.url || ""; f.token.value = c.token || ""; f.mode.innerHTML = opts(c.mode); f.admin.innerHTML = opts(c.admin);
+    f.scope.value = c.scope || "new"; f.fail.value = c.fail || "open"; f.timeout_s.value = c.timeout_s || 8;
+  }
+  $("gd-keys").innerHTML = (d.keys || []).length ? (d.keys || []).map((k) => `<label>${esc(k.name)}<select data-gdkey="${esc(k.id)}"><option value="">wie Standard</option>${opts((c.keys || {})[k.id] || "_")}</select></label>`).join("")
+    : '<span class="note">Je Key lässt sich der Modus abweichend einstellen, sobald es eigene Keys gibt.</span>';
+  const l = d.last || {};
+  if (!$("gd-msg").dataset.busy) $("gd-msg").innerHTML = !c.url ? "aus" : l.ok === false ? `<span class="bad-text">zuletzt nicht erreichbar: ${esc(l.error || "")}</span>` : l.ok ? '<span class="good-text">zuletzt erreichbar</span>' : "noch nicht benutzt";
+}
+async function gdFetch() { try { gdState.data = await api("/api/guard", { method: "POST", body: '{"action":"get"}' }); gdRender(); } catch (e) { /* later */ } }
+$("gd-save").addEventListener("click", async () => {
+  const f = $("gd-form"), keys = {};
+  for (const el of document.querySelectorAll("[data-gdkey]")) if (el.value) keys[el.dataset.gdkey] = el.value;
+  const b = { action: "set", url: f.url.value.trim(), token: f.token.value, mode: f.mode.value, admin: f.admin.value, scope: f.scope.value, fail: f.fail.value, timeout_s: f.timeout_s.value, keys };
+  try { const r = await api("/api/guard", { method: "POST", body: JSON.stringify(b) });
+    $("gd-msg").innerHTML = r.error ? `<span class="bad-text">${esc(r.error)}</span>` : '<span class="good-text">gespeichert</span>';
+    if (!r.error) { gdState.data = r; gdRender(); }
+  } catch (e) { $("gd-msg").textContent = "Fehler: " + e.message; }
+});
+$("gd-test").addEventListener("click", async () => {
+  $("gd-msg").dataset.busy = "1"; $("gd-msg").textContent = "prüfe …";
+  try { const r = await api("/api/guard", { method: "POST", body: '{"action":"test"}' });
+    $("gd-msg").innerHTML = r.ok ? `<span class="good-text">${esc(r.note)}</span> · <span class="note">${esc(r.masked || "")}</span>` : `<span class="bad-text">${esc(r.error || "nicht erreichbar")}</span>`;
+  } catch (e) { $("gd-msg").textContent = "Fehler: " + e.message; }
+  setTimeout(() => { delete $("gd-msg").dataset.busy; }, 15000);
+});
+const auState = { data: null, busy: false, t: 0 };
+function auDetail(e) {
+  const b = Object.assign({}, e.body || {}); delete b.action;
+  const txt = Object.keys(b).length ? JSON.stringify(b) : "";
+  return txt.length > 140 ? `<span title="${esc(txt)}">${esc(txt.slice(0, 140))} …</span>` : esc(txt);
+}
+function auRender() {
+  const list = (auState.data && auState.data.entries) || [];
+  $("au-list").innerHTML = list.map((e) => `<tr><td>${new Date(e.t * 1000).toLocaleString("de-DE")}</td>`
+    + `<td title="${esc([e.ip, e.agent].filter(Boolean).join(" · "))}">${esc(e.host || e.ip || "–")}</td><td>${esc(e.what || e.path)}</td><td>${esc(e.action || "–")}</td>`
+    + `<td style="font-family:var(--mono,monospace);font-size:12px">${auDetail(e)}</td>`
+    + `<td>${e.ok ? '<span class="pill sm ok">ok</span>' : `<span class="pill sm bad" title="${esc(e.error || "")}">Fehler</span> <span class="note">${esc((e.error || "").slice(0, 80))}</span>`}</td></tr>`).join("")
+    || `<tr><td colspan="6" class="muted">${$("au-q").value.trim() ? "Kein Eintrag passt zur Suche." : "Noch keine Änderungen protokolliert (seit Version 2.31)."}</td></tr>`;
+  $("au-more").textContent = auState.data && auState.data.more ? `Gezeigt: die neuesten ${list.length}. Für ältere bitte suchen.` : "";
+}
+async function auFetch() {
+  if (auState.busy) return;
+  auState.busy = true;
+  try { auState.data = await api("/api/audit", { method: "POST", body: JSON.stringify({ limit: 300, q: $("au-q").value.trim() }) }); auRender(); } catch (e) { /* next time */ }
+  auState.busy = false;
+}
+$("au-reload").addEventListener("click", auFetch);
+$("au-q").addEventListener("input", () => { clearTimeout(auState.t); auState.t = setTimeout(auFetch, 300); });
+$("au-csv").addEventListener("click", () => {
+  const q = (v) => { const t = v == null ? "" : String(v); return /[";\n]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t; };
+  const rows = ((auState.data && auState.data.entries) || []).map((e) => [new Date(e.t * 1000).toLocaleString("de-DE"), e.host || "", e.ip || "", e.agent || "", e.what || "", e.path || "", e.action || "", JSON.stringify(e.body || {}), e.ok ? "ok" : "Fehler", e.error || ""].map(q).join(";"));
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob(["\ufeff" + ["Zeit;Rechner;IP;Browser;Bereich;Pfad;Aktion;Einzelheiten;Ergebnis;Fehler"].concat(rows).join("\r\n")], { type: "text/csv;charset=utf-8" }));
+  a.download = "myrmid-aenderungen-" + new Date().toISOString().slice(0, 10) + ".csv";
+  a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+});
 async function keysFetch() {
   if (keysState.busy) return;
   keysState.busy = true;
