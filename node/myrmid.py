@@ -14,7 +14,7 @@ Workers advertise themselves exactly like worker phones do
 PC like any other phone. The service types, the privatelm:// QR codes and
 the ids keep their PrivateLM names: they are the protocol the app (and
 phones running older builds) speak, MyrmidLM is a fork of PrivateLM. Phones and PC must run the same llama.cpp RPC
-protocol (rpc10); build.sh builds the commit the app vendors.
+protocol (rpc12); build.sh builds the commit the app vendors.
 
 The RPC protocol has no authentication: run workers only on a network you
 trust (home LAN, or a VPN such as NetBird/WireGuard with --host set to the
@@ -43,7 +43,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-RPC_VERSION = "rpc10"
+RPC_VERSION = "rpc12"
 WORKER_TYPE = "_privatelm._tcp.local."
 SERVER_TYPE = "_privatelm-api._tcp.local."
 HOST_TYPE = "_privatelm-host._tcp.local."  # PCs that load whole models for a master's router
@@ -631,6 +631,9 @@ def _gguf_read(path: str) -> tuple[dict, dict[str, int]]:
                 return read_str()
             if t == 9:
                 et, n = struct.unpack("<IQ", f.read(12))
+                if et in scalar and n <= 1024:  # small ones (per-layer settings) with their values
+                    fmt = f"<{n}{scalar[et]}"
+                    return ("array", n, struct.unpack(fmt, f.read(struct.calcsize(fmt))))
                 if et in scalar:
                     f.seek(struct.calcsize("<" + scalar[et]) * n, 1)
                 else:
@@ -663,6 +666,31 @@ def _gguf_read(path: str) -> tuple[dict, dict[str, int]]:
     return kv, sizes
 
 
+SWA_PATTERN = {"muse-glimmer": 4, "muse-spark": 4, "gemma3": 6, "gemma2": 2}  # llama.cpp's default when the GGUF has none
+
+
+def _per_layer(v, n_layer: int) -> list:
+    """A per-layer setting (one number or an array) as a list of n_layer ints."""
+    if isinstance(v, tuple) and len(v) == 3:
+        vals = [int(x) for x in v[2]]
+        return (vals + [vals[-1]] * n_layer)[:n_layer] if vals else []
+    return [int(v)] * n_layer if isinstance(v, (int, float)) and not isinstance(v, bool) else []
+
+
+def _swa_layers(kv: dict, arch: str, n_layer: int) -> list:
+    """Which layers use the sliding window (True) and which see the whole context."""
+    if not isinstance(kv.get(f"{arch}.attention.sliding_window"), int) or not kv[f"{arch}.attention.sliding_window"]:
+        return [False] * n_layer
+    pat = kv.get(f"{arch}.attention.sliding_window_pattern")
+    if isinstance(pat, tuple) and len(pat) == 3:
+        vals = [bool(x) for x in pat[2]]
+        return (vals + [False] * n_layer)[:n_layer]
+    n = pat if isinstance(pat, int) and not isinstance(pat, bool) else SWA_PATTERN.get(arch, 0)
+    if not n or n <= 1:
+        return [False] * n_layer
+    return [i % n < n - 1 for i in range(n_layer)]  # every n-th layer sees everything
+
+
 def _gguf_model(kv: dict, sizes: dict[str, int], file_size: int, ctx: int, kv_type: Optional[str]) -> ModelInfo:
     arch = kv.get("general.architecture")
     a = lambda k, d=None: kv.get(f"{arch}.{k}", d)  # noqa: E731
@@ -675,15 +703,20 @@ def _gguf_model(kv: dict, sizes: dict[str, int], file_size: int, ctx: int, kv_ty
     out = sizes.get("output.weight", sizes.get("token_embd.weight", 0))
 
     n_embd = a("embedding_length", 0) or 0
-    n_head = a("attention.head_count", 1)
-    n_head_kv = a("attention.head_count_kv", n_head)
-    n_head = n_head if isinstance(n_head, int) and n_head > 0 else 1
-    n_head_kv = n_head_kv if isinstance(n_head_kv, int) and n_head_kv > 0 else n_head
+    n_head = _per_layer(a("attention.head_count", 1), n_layer)
+    n_head = max(n_head) if n_head and max(n_head) > 0 else 1
+    heads_kv = _per_layer(a("attention.head_count_kv", n_head), n_layer)  # a list in some models (0: no attention)
+    heads_kv = [h if h >= 0 else n_head for h in heads_kv] if heads_kv else [n_head] * n_layer
     k_dim = a("attention.key_length", n_embd // n_head if n_embd else 128)
     v_dim = a("attention.value_length", k_dim)
     vocab = kv.get("tokenizer.ggml.tokens")
     n_vocab = vocab[1] if isinstance(vocab, tuple) else a("vocab_size", 0) or 0
-    kv_layer = ctx * n_head_kv * (k_dim + v_dim) * KV_BYTES.get(kv_type or "f16", 2.0)  # K and V
+    # Sliding window attention (Gemma, Muse Glimmer …): most layers keep only the last n_swa tokens in the cache
+    swa = _swa_layers(kv, arch, n_layer)
+    window = a("attention.sliding_window", 0)
+    swa_ctx = min(ctx, window + 512) if isinstance(window, int) and window > 0 else ctx
+    kv_layer = sum(h * (swa_ctx if is_swa else ctx) for h, is_swa in zip(heads_kv, swa)) / n_layer \
+        * (k_dim + v_dim) * KV_BYTES.get(kv_type or "f16", 2.0)  # K and V, averaged over the layers
     # Hybrid models (Qwen3-Next, Qwen3.x-Flash-Next …): only every n-th layer
     # is attention with a KV cache, the others keep a small fixed state. Spread
     # over all layers, the KV cache is that much smaller per layer.
@@ -693,7 +726,9 @@ def _gguf_model(kv: dict, sizes: dict[str, int], file_size: int, ctx: int, kv_ty
             if mm}
     every = a("full_attention_interval") or next((v for k, v in kv.items()
                                                  if k.endswith(".full_attention_interval")), 0)
-    if 0 < len(attn) < n_layer:
+    if any(h == 0 for h in heads_kv):
+        pass  # the per-layer head counts already say which layers have attention
+    elif 0 < len(attn) < n_layer:
         kv_layer *= len(attn) / n_layer
     elif isinstance(every, int) and every > 1:
         kv_layer /= every
@@ -13499,6 +13534,10 @@ CATALOG = [
     ("qwen3-14b", "bartowski/Qwen_Qwen3-14B-GGUF", "Q4_K_M", "mittel bis groß"),
     ("qwen3.8-27b", "unsloth/Qwen3.8-27B-GGUF", "Q4_K_M", "groß, dicht: lohnt den Verbund"),
     ("qwen3-32b", "bartowski/Qwen_Qwen3-32B-GGUF", "Q4_K_M", "groß, dicht: lohnt den Verbund"),
+    ("muse-glimmer-1.5-30b", "unsloth/Muse-Glimmer-1.5-30B-GGUF", "UD-Q4_K_XL",
+     "Meta, dicht 30B, Vision, Agenten/Coding, ≈ 16 GB (aus Metas INT4-QAT): eine 24/32-GB-Karte"),
+    ("muse-glimmer-1.5-30b-q8", "unsloth/Muse-Glimmer-1.5-30B-GGUF", "Q8_0",
+     "wie oben in Q8, ≈ 30 GB: zwei Karten (z. B. 32 + 16 GB); kaum besser als Q4, halb so schnell"),
     ("qwen3.6-35b-a3b", "unsloth/Qwen3.6-35B-A3B-GGUF", "UD-Q4_K_M", "MoE: schnell bei viel RAM im Master"),
     ("qwen3-vl-4b", "Qwen/Qwen3-VL-4B-Instruct-GGUF", "Q4_K_M", "Vision: liest Bilder, Fotos, Scans (OCR); 6-GB-GPU"),
     ("qwen3-vl-8b", "Qwen/Qwen3-VL-8B-Instruct-GGUF", "Q4_K_M", "Vision: Bilder, Dokumente, OCR; ab 8 GB VRAM"),
