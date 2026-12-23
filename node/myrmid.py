@@ -4428,6 +4428,8 @@ class Dashboard:
                                  "/api/cancel": lambda b: self.router.cancel(b) if self.router else {"ok": False},
                                  "/api/requests": lambda b: self.router.requests_all() if self.router else {"requests": []},
                                  "/api/audit": audit_read,
+                                 "/api/sampling": lambda b: self.router.sampling.api(
+                                     b, sorted({x.group or x.label for x in self.router.backends})) if self.router else {"error": "kein Router"},
                                  "/api/guard": lambda b: self.router.guard.api(b, self.router.keys) if self.router else {"error": "kein Router"}},
                                 key=self.sp.key, public=("/",), streams={"/api/chat": self.chat}, audit=audit_write)
         if not _start_http(self.args.host, self.args.dashboard_port, handler):
@@ -11230,6 +11232,75 @@ class Guard:
                 "keys": [{"id": kid, "name": k.get("name") or kid} for kid, k in keys.items()]}
 
 
+SAMPLING_FILE = CONFIG_DIR / "sampling.json"
+SAMPLING_KEYS = {"temperature": (0.0, 2.0), "top_p": (0.0, 1.0), "top_k": (0, 1000), "min_p": (0.0, 1.0),
+                 "repeat_penalty": (0.5, 2.0), "presence_penalty": (-2.0, 2.0), "frequency_penalty": (-2.0, 2.0)}
+
+
+class Sampling:
+    """Sampling values per model (its name for clients): how the next token is drawn. "default" fills in what a
+    client doesn't send, "force" also replaces what it sends. Nothing set: the request goes as it came (Strata
+    then uses the model card's values itself)."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        try:
+            got = json.loads(SAMPLING_FILE.read_text())
+            self.conf = got if isinstance(got, dict) else {}
+        except (OSError, ValueError):
+            self.conf = {}
+
+    def apply(self, name: str, body: dict) -> str:
+        """Changes body in place; returns a note for the monitor ("" when nothing changed)."""
+        c = self.conf.get(name) or {}
+        vals = {k: v for k, v in (c.get("values") or {}).items() if k in SAMPLING_KEYS}
+        if not vals:
+            return ""
+        force = c.get("mode") == "force"
+        changed = []
+        for k, v in vals.items():
+            if force or body.get(k) is None:
+                if body.get(k) != v:
+                    body[k] = v
+                    changed.append(k)
+        if changed and "repeat_penalty" in changed:
+            body.setdefault("repetition_penalty", body["repeat_penalty"])  # vLLM's name for it
+        return ("Sampling " + ("erzwungen" if force else "ergänzt") + ": " + ", ".join(changed)) if changed else ""
+
+    def api(self, body: dict, names: list) -> dict:
+        if str(body.get("action") or "get") == "set":
+            name = str(body.get("model") or "").strip()[:120]
+            if not name:
+                return {"error": "Modell angeben"}
+            vals = {}
+            for k, (lo, hi) in SAMPLING_KEYS.items():
+                v = (body.get("values") or {}).get(k)
+                if v in (None, ""):
+                    continue
+                try:
+                    v = float(str(v).replace(",", "."))
+                except ValueError:
+                    return {"error": f"{k}: Zahl erwarten"}
+                if not lo <= v <= hi:
+                    return {"error": f"{k}: Wert zwischen {lo:g} und {hi:g}"}
+                vals[k] = int(v) if k == "top_k" else round(v, 4)
+            mode = body.get("mode") if body.get("mode") in ("default", "force") else "default"
+            with self.lock:
+                if vals:
+                    self.conf[name] = {"mode": mode, "values": vals}
+                else:
+                    self.conf.pop(name, None)
+                try:
+                    SAMPLING_FILE.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = SAMPLING_FILE.with_suffix(".tmp")
+                    tmp.write_text(json.dumps(self.conf, indent=2, ensure_ascii=False))
+                    os.replace(tmp, SAMPLING_FILE)
+                except OSError as e:
+                    return {"error": f"nicht gespeichert: {e}"}
+            log(f"Sampling {name}: {mode} {vals or 'aus'}")
+        return {"conf": self.conf, "models": names, "keys": list(SAMPLING_KEYS)}
+
+
 class Router:
     """One endpoint in front of every model: the master's own (big, and the
     optional fast one) and those the hosts load. Requests go by model name
@@ -11297,6 +11368,7 @@ class Router:
         self.key_index = {k["hash"]: kid for kid, k in self.keys.items() if k.get("hash")}
         self.key_inflight: dict[str, int] = {}  # running requests per own key (its "parallel" limit)
         self.guard = Guard()
+        self.sampling = Sampling()
         self.hit_lookup = None  # callback(where, t) -> (hit_rate, pcie_share): Strata's expert cache for a request
 
     # API keys ------------------------------------------------------------------
@@ -12527,6 +12599,10 @@ class Router:
                     reason += f", Key erlaubt {backend.group or backend.label} nicht"
                 if isinstance(body, dict) and path.rstrip("/") in ("/v1/chat/completions", "/chat/completions",
                                                                    "/v1/completions", "/completions", "/completion"):
+                    snote = router.sampling.apply(gated.group or gated.label, body)
+                    if snote:
+                        reason += ", " + snote
+                        raw = json.dumps(body, ensure_ascii=False).encode()
                     try:
                         new_raw, refused, gnote = router.guard.check(
                             kid, (router.keys.get(kid) or {}).get("name") or "", body)

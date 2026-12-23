@@ -624,6 +624,11 @@ table.req tr.bg-task td { opacity: .72; }
       <div class="share" id="share" aria-hidden="true"></div>
       <div class="muted" style="font-size:.84rem" id="share-text"></div>
       <ul class="decisions" id="decisions" aria-label="Letzte Entscheidungen"></ul>
+      <details class="sampling" id="sm-box" style="margin-top:12px"><summary style="cursor:pointer;font-weight:600">Sampling je Modell (Temperatur, top_p, top_k …)</summary>
+        <p class="muted" style="font-size:.84rem;margin:6px 0">So wählt das Modell das nächste Wort. <b>Temperatur</b>: wie zufällig (0 = immer das wahrscheinlichste, 1 = wie trainiert). <b>top_p</b>: nur die wahrscheinlichsten Wörter, bis zusammen diese Wahrscheinlichkeit erreicht ist. <b>top_k</b>: höchstens so viele Kandidaten. <b>min_p</b>: Kandidaten unter diesem Anteil des besten fallen weg. <b>repeat/presence_penalty</b>: bremsen Wiederholungen. „ergänzen“ setzt die Werte nur, wenn der Client keine schickt; „erzwingen“ ersetzt auch, was der Client schickt. Leer: die Anfrage geht unverändert weiter (Strata nimmt dann selbst die Werte der Modellkarte).</p>
+        <div style="overflow-x:auto"><table class="lan"><thead><tr><th>Modell</th><th>Vorlage</th><th>Art</th><th>Temp.</th><th>top_p</th><th>top_k</th><th>min_p</th><th>repeat</th><th>presence</th><th></th></tr></thead><tbody id="sm-list"><tr><td colspan="10" class="muted">lädt …</td></tr></tbody></table></div>
+        <span class="muted" id="sm-msg" role="status"></span>
+      </details>
     </div>
     <div class="examples" id="examples" hidden>
       <div class="panel-head" style="margin:0"><h3 style="margin:0;font-size:1rem">Beispielsätze</h3><span class="muted" id="ex-state"></span></div>
@@ -2333,6 +2338,51 @@ function exTargets(r) {
   return opts;
 }
 
+const SM_PRESETS = {
+  glimmer: ["Muse Glimmer 1.5", { temperature: 1.0, top_p: 0.95, top_k: 64 }],
+  qwen4t: ["Qwen4 mit Denken", { temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0 }],
+  qwen4i: ["Qwen4 ohne Denken", { temperature: 0.7, top_p: 0.8, top_k: 20, min_p: 0, presence_penalty: 1.5 }],
+  deepseek: ["DeepSeek V4.1", { temperature: 1.0, top_p: 1.0 }],
+  ling: ["Ling 3.2", { temperature: 0.6, top_p: 0.95, top_k: 20 }],
+  code: ["Code (genau)", { temperature: 0.2, top_p: 0.95, top_k: 40 }],
+};
+const SM_KEYS = ["temperature", "top_p", "top_k", "min_p", "repeat_penalty", "presence_penalty"];
+const smState = { t: 0, busy: false };
+function smRender(d) {
+  const conf = d.conf || {};
+  const names = [...new Set([...(d.models || []), ...Object.keys(conf)])].sort();
+  if (document.activeElement && $("sm-list").contains(document.activeElement)) return;
+  $("sm-list").innerHTML = names.map((n) => {
+    const c = conf[n] || {}, v = c.values || {};
+    return `<tr data-sm="${esc(n)}"><td><code>${esc(n)}</code></td>
+      <td><select data-smp><option value="">–</option>${Object.entries(SM_PRESETS).map(([k, [l]]) => `<option value="${k}">${esc(l)}</option>`).join("")}</select></td>
+      <td><select data-smk="mode"><option value="default"${c.mode !== "force" ? " selected" : ""}>ergänzen</option><option value="force"${c.mode === "force" ? " selected" : ""}>erzwingen</option></select></td>
+      ${SM_KEYS.map((k) => `<td><input data-smk="${k}" inputmode="decimal" value="${v[k] ?? ""}" style="width:4.5em"></td>`).join("")}
+      <td><button class="btn quiet small" type="button" data-smsave>Speichern</button></td></tr>`;
+  }).join("") || '<tr><td colspan="10" class="muted">Noch keine Modelle am Router.</td></tr>';
+}
+async function smFetch(force) {
+  if (smState.busy || (!force && Date.now() - smState.t < 60000) || !$("sm-box").open) return;
+  smState.busy = true;
+  try { smRender(await api("/api/sampling", { method: "POST", body: '{"action":"get"}' })); smState.t = Date.now(); } catch (e) { /* later */ }
+  smState.busy = false;
+}
+$("sm-box").addEventListener("toggle", () => smFetch(true));
+$("sm-list").addEventListener("change", (ev) => {
+  const sel = ev.target.closest("[data-smp]"); if (!sel || !sel.value) return;
+  const tr = sel.closest("tr"), vals = SM_PRESETS[sel.value][1];
+  for (const k of SM_KEYS) tr.querySelector(`[data-smk="${k}"]`).value = vals[k] ?? "";
+});
+$("sm-list").addEventListener("click", async (ev) => {
+  if (!ev.target.closest("[data-smsave]")) return;
+  const tr = ev.target.closest("tr"), values = {};
+  for (const k of SM_KEYS) values[k] = tr.querySelector(`[data-smk="${k}"]`).value.trim();
+  try {
+    const r = await api("/api/sampling", { method: "POST", body: JSON.stringify({ action: "set", model: tr.dataset.sm, mode: tr.querySelector('[data-smk="mode"]').value, values }) });
+    $("sm-msg").innerHTML = r.error ? `<span class="bad-text">${esc(r.error)}</span>` : `<span class="good-text">${esc(tr.dataset.sm)} gespeichert, gilt ab der nächsten Anfrage</span>`;
+    if (!r.error) { document.activeElement.blur(); smRender(r); }
+  } catch (e) { $("sm-msg").textContent = "Fehler: " + e.message; }
+});
 function renderExamples(r) {
   const box = $("examples");
   box.hidden = r.mode !== "examples" || !r.enabled;
