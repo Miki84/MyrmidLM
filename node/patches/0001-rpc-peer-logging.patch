@@ -1,8 +1,8 @@
 diff --git a/ggml/src/ggml-rpc/ggml-rpc.cpp b/ggml/src/ggml-rpc/ggml-rpc.cpp
-index ffa9118f7..8edbe12f9 100644
+index 3b110be4..a9ee8521 100644
 --- a/ggml/src/ggml-rpc/ggml-rpc.cpp
 +++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
-@@ -3021,7 +3021,8 @@ void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir
+@@ -2949,7 +2949,8 @@ void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir
          }
          LOG_INFO("Accepted client connection\n");
          rpc_serve_client(backends, cache_dir, client_socket);
@@ -13,10 +13,10 @@ index ffa9118f7..8edbe12f9 100644
      rpc_transport_shutdown();
      for (auto backend : backends) {
 diff --git a/ggml/src/ggml-rpc/transport.cpp b/ggml/src/ggml-rpc/transport.cpp
-index c7d9f5321..35a4535b0 100644
+index 1fb17482..886b9a45 100644
 --- a/ggml/src/ggml-rpc/transport.cpp
 +++ b/ggml/src/ggml-rpc/transport.cpp
-@@ -724,7 +724,20 @@ static bool set_reuse_addr(sockfd_t sockfd) {
+@@ -1005,7 +1005,20 @@ static bool set_reuse_addr(sockfd_t sockfd) {
  }
  
  socket_ptr socket_t::accept() {
@@ -37,7 +37,7 @@ index c7d9f5321..35a4535b0 100644
      if (!is_valid_fd(client_socket_fd)) {
          return nullptr;
      }
-@@ -732,6 +745,12 @@ socket_ptr socket_t::accept() {
+@@ -1013,6 +1026,12 @@ socket_ptr socket_t::accept() {
          LOG_ERROR("Failed to set TCP_NODELAY\n");
          return nullptr;
      }
@@ -48,5 +48,5 @@ index c7d9f5321..35a4535b0 100644
 +    setsockopt(client_socket_fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &service, sizeof(service));
 +#endif
      LOG_DBG("[%s] accepted client connection\n", __func__);
-     return socket_ptr(new socket_t(std::make_unique<impl>(client_socket_fd)));
+     return socket_ptr(new socket_t(std::make_unique<impl>(client_socket_fd, true)));
  }
