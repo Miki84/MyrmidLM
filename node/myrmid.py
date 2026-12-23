@@ -3634,6 +3634,40 @@ DASHBOARD_PORT = 8090
 HISTORY_POINTS = 300  # x 2 s = 10 minutes
 
 
+DISK_FS = {"ext4", "ext3", "xfs", "btrfs", "zfs", "f2fs", "bcachefs", "jfs", "reiserfs", "ntfs", "ntfs3", "exfat", "vfat"}
+DISK_SKIP = ("/boot", "/snap", "/var/lib/docker", "/var/lib/containers", "/run", "/proc", "/sys", "/dev")
+
+
+def disk_usage_list(limit: int = 5) -> list[dict]:
+    """The PC's own drives for the host card: every real file system (ext4, xfs, btrfs, zfs ...) once, by device,
+    without /boot, snaps and container layers; "/" first, then the largest. Sizes in MiB like the RAM."""
+    out, seen = [], set()
+    try:
+        lines = Path("/proc/mounts").read_text().splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 3 or parts[2] not in DISK_FS:
+            continue
+        mnt = parts[1].replace("\\040", " ")
+        if mnt != "/" and mnt.startswith(DISK_SKIP):
+            continue
+        try:
+            dev = os.stat(mnt).st_dev
+            v = os.statvfs(mnt)
+        except OSError:
+            continue
+        total = v.f_blocks * v.f_frsize
+        if dev in seen or total < 2**30:  # one entry per file system; tiny ones (EFI, recovery) are left out
+            continue
+        seen.add(dev)
+        free = v.f_bavail * v.f_frsize
+        out.append({"mount": mnt, "total_mb": total // 2**20, "used_mb": (total - free) // 2**20})
+    out.sort(key=lambda d: (d["mount"] != "/", -d["total_mb"]))
+    return out[:limit]
+
+
 class SystemStats:
     """CPU, RAM, network and GPU readings of this PC, with rates computed
     between calls."""
@@ -3679,6 +3713,7 @@ class SystemStats:
             "net_rx_total": rx,
             "net_tx_total": tx,
             "gpus": self.gpus(),
+            "disks": disk_usage_list(),
         }
 
     def gpus(self) -> list[dict]:

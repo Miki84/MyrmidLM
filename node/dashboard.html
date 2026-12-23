@@ -1592,6 +1592,11 @@ function calText(s, id) {
   return `<span title="Gemessene Geschwindigkeit im Verhältnis zur Schätzung aus der Speicherbandbreite">gemessen <b class="num">${nf(f, 2)}×</b> der Schätzung</span>`;
 }
 
+function diskMeters(st) {  // one bar per drive: "Platte", the mount point, used of total (TB from 1 TB on)
+  const sz = (mb) => mb >= 1024 * 1024 ? nf(mb / 1048576, 2) + " TB" : nf(mb / 1024, 0) + " GB";
+  return (st.disks || []).map((d) => meter("Platte", d.total_mb ? 100 * d.used_mb / d.total_mb : null,
+    `<span title="${esc(d.mount)}: ${sz(d.total_mb - d.used_mb)} frei">${esc(d.mount)} · ${sz(d.used_mb)} / ${sz(d.total_mb)}</span>`, 85, 95)).join("");
+}
 function machineCard(s, id, st, extra) {
   const c = machineColor(id);
   const stats = st.stats || {};
@@ -1607,6 +1612,7 @@ function machineCard(s, id, st, extra) {
       ${gpus || (stats.host ? `<div class="note">Keine GPU-Messwerte (Intel-GPU oder ohne Treiberwerkzeug).</div>` : "")}
       ${stats.host ? meter("CPU", stats.cpu_pct, nf(stats.cpu_pct, 0) + " %" + tempText(stats.cpu_temp_c)) : ""}
       ${stats.host ? meter("RAM", ramPct, `${gb(stats.ram_used_mb)} / ${gb(stats.ram_total_mb)}`, 90, 97) : ""}
+      ${stats.host ? diskMeters(stats) : ""}
       ${stats.host ? `<div class="kv"><span>Netz empfangen <b class="num">${rateText(stats.net_rx_kbps)}</b></span><span>gesendet <b class="num">${rateText(stats.net_tx_kbps)}</b></span></div>` : ""}
       ${extra || ""}
     </div></article>`;
@@ -1798,7 +1804,8 @@ function hostStats(x) {
   const ramPct = st.ram_total_mb ? 100 * st.ram_used_mb / st.ram_total_mb : null;
   return `<div class="host-stats">${gpus.map(gpuBlock).join("")}
     ${meter("CPU", st.cpu_pct, nf(st.cpu_pct, 0) + " %" + tempText(st.cpu_temp_c))}
-    ${st.ram_total_mb ? meter("RAM", ramPct, `${gb(st.ram_used_mb)} / ${gb(st.ram_total_mb)}`, 90, 97) : ""}</div>`;
+    ${st.ram_total_mb ? meter("RAM", ramPct, `${gb(st.ram_used_mb)} / ${gb(st.ram_total_mb)}`, 90, 97) : ""}
+    ${diskMeters(st)}</div>`;
 }
 
 const hostOpen = {};  // which host cards have their saved configurations open
