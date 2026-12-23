@@ -13538,6 +13538,10 @@ CATALOG = [
      "Meta, dicht 30B, Vision, Agenten/Coding, ≈ 16 GB (aus Metas INT4-QAT): eine 24/32-GB-Karte"),
     ("muse-glimmer-1.5-30b-q8", "unsloth/Muse-Glimmer-1.5-30B-GGUF", "Q8_0",
      "wie oben in Q8, ≈ 30 GB: zwei Karten (z. B. 32 + 16 GB); kaum besser als Q4, halb so schnell"),
+    ("nemochonk-nano-95b", "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF", "UD-Q4_K_XL",
+     "Mistral 5 Nano (Mistral/NVIDIA), MoE 95B/7B aktiv, Vision, ≈ 53 GB: 48 GB GPU + Experten im RAM"),
+    ("nemochonk-nano-95b-iq2", "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF", "UD-IQ2_XXS",
+     "wie oben in 2 Bit, ≈ 27 GB: passt auf eine 32-GB-Karte, spürbar ungenauer"),
     ("qwen3.6-35b-a3b", "unsloth/Qwen3.6-35B-A3B-GGUF", "UD-Q4_K_M", "MoE: schnell bei viel RAM im Master"),
     ("qwen3-vl-4b", "Qwen/Qwen3-VL-4B-Instruct-GGUF", "Q4_K_M", "Vision: liest Bilder, Fotos, Scans (OCR); 6-GB-GPU"),
     ("qwen3-vl-8b", "Qwen/Qwen3-VL-8B-Instruct-GGUF", "Q4_K_M", "Vision: Bilder, Dokumente, OCR; ab 8 GB VRAM"),
@@ -13637,6 +13641,8 @@ def hf_resolve(repo: str, quant: str) -> dict:
         if not low.endswith(".gguf"):
             continue
         base = low.rsplit("/", 1)[-1]
+        if base.startswith("mtp-") or "/mtp/" in f"/{low}":  # the MTP head for speculative decoding, no model
+            continue
         if not (base.endswith(f"-{q}.gguf") or base.endswith(f".{q}.gguf") or f"-{q}-0000" in base
                 or f"/{q}/" in f"/{low}" or base == f"{q}.gguf"):
             continue
