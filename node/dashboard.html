@@ -1625,7 +1625,7 @@ function calText(s, id) {
 
 function diskMeters(st) {  // one bar per drive: "Platte", the mount point, used of total (TB from 1 TB on)
   const sz = (mb) => mb >= 1024 * 1024 ? nf(mb / 1048576, 2) + " TB" : nf(mb / 1024, 0) + " GB";
-  return (st.disks || []).map((d) => meter("Platte", d.total_mb ? 100 * d.used_mb / d.total_mb : null,
+  return (st.disks || []).map((d) => meter("HDD", d.total_mb ? 100 * d.used_mb / d.total_mb : null,
     `<span title="${esc(d.mount)}: ${sz(d.total_mb - d.used_mb)} frei">${esc(d.mount)} · ${sz(d.used_mb)} / ${sz(d.total_mb)}</span>`, 85, 95)).join("");
 }
 function machineCard(s, id, st, extra) {
