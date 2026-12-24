@@ -2041,6 +2041,33 @@ function renderHosts(s) {
           ${pw.possible ? `<label class="inline"><input class="mini" name="pw_${esc(c.bus)}" data-pw-bus="${esc(c.bus)}" data-pw-min="${c.min_w}" data-pw-max="${c.max_w}" data-pw-now="${c.limit_w}" inputmode="numeric" value="${esc(String(e["pw_" + c.bus] ?? Math.round(c.limit_w)))}"> W</label>${c.saved_w || Math.abs(c.limit_w - (c.default_w || c.limit_w)) > 1 ? `<button class="btn quiet small" type="button" data-hpower-reset="${esc(c.bus)}" title="Zurück auf ${pwW(c.default_w)} und nicht mehr beim Start setzen">Standard</button>` : ""}` : ""}</div>`).join("")}
         ${pw.possible ? `<div class="kv"><button class="btn small" type="button" data-hpower>Übernehmen und dauerhaft speichern</button></div>` : ""}
       </details>`;
+    const sto = x.storage || null;
+    const storageRow = !sto ? "" : (() => {
+      const units = sto.units || [], total = units.reduce((a, u) => a + (u.bytes || 0), 0);
+      const sz = (b) => b >= 2 ** 40 ? nf(b / 2 ** 40, 2) + " TB" : b >= 2 ** 30 ? nf(b / 2 ** 30, b >= 10 * 2 ** 30 ? 0 : 1) + " GB" : nf(b / 2 ** 20, 0) + " MB";
+      const conf = sto.target || {}, mv = sto.move || {}, cands = sto.candidates || [];
+      const where = conf.mount ? conf.mount : "Systemplatte";
+      const modeNow = conf.mode === "auto" ? "auto" : conf.mount ? "disk:" + conf.mount : "system";
+      const opts = [`<option value="system"${modeNow === "system" ? " selected" : ""}>Systemplatte (wie bisher)</option>`]
+        .concat(cands.map((c) => `<option value="disk:${esc(c.mount)}"${modeNow === "disk:" + c.mount ? " selected" : ""}${c.ok ? "" : " disabled"}>${esc(c.mount)} · ${nf(c.free_gb, 0)} GB frei${c.ok ? "" : " (zu wenig Platz)"}</option>`))
+        .concat([`<option value="auto"${modeNow === "auto" ? " selected" : ""}>automatisch: Laufwerk mit dem meisten Platz</option>`]).join("");
+      const moving = mv.running ? `<div class="note">Verschiebe nach ${esc(mv.to || "")}: ${esc(mv.phase || "")} ${mv.total_bytes ? `${sz(mv.done_bytes || 0)} von ${sz(mv.total_bytes)} (${nf(100 * (mv.done_bytes || 0) / mv.total_bytes, 0)} %)` : ""}${mv.current ? ` · ${esc(mv.current)}` : ""}</div>`
+        : mv.phase === "Fehler" ? `<div class="note bad">Verschieben fehlgeschlagen: ${esc(mv.error || "")}</div>`
+        : mv.phase === "fertig" && mv.finished && Date.now() / 1000 - mv.finished < 3600 ? `<div class="note good-text">Verschoben nach ${esc(mv.to === "system" ? "Systemplatte" : mv.to || "")}.</div>` : "";
+      const rows = units.map((u) => `<tr><td>${esc(u.label)}</td><td title="${esc((u.paths || []).join("\n"))}"><code>${esc(u.name)}</code>${u.partial ? ' <span class="pill sm busy">unvollständig</span>' : ""}</td>
+          <td class="num" style="white-space:nowrap">${sz(u.bytes || 0)}</td><td>${esc(u.mount || "")}</td>
+          <td>${u.in_use ? `<span class="pill sm ok" title="${esc(u.in_use)}">in Benutzung</span>` : ""}</td>
+          <td>${u.in_use || !sto.possible ? "" : `<button class="btn quiet small" type="button" data-hmodel-del="${esc(u.id)}" data-name="${esc(u.label + " " + u.name + " (" + sz(u.bytes || 0) + ")")}">Löschen</button>`}</td></tr>`).join("");
+      return `<details class="wide power-set"${hostOpen[x.id + ":sto"] ? " open" : ""} data-sto><summary>Modelle und Speicher <span class="note">${units.length ? `${units.length} Modelle, ${sz(total)}` : sto.at ? "keine Modelle" : "noch nicht eingelesen"} · Ablage: ${esc(where)}${conf.mode === "auto" ? " (automatisch)" : ""}</span></summary>
+        ${!sto.possible ? `<div class="note">Dieser PC kann das noch nicht aus dem Dashboard: einmal <code>install.sh</code> ausführen.</div>` : ""}
+        <div class="kv"><button class="btn quiet small" type="button" data-hmodels-scan>${sto.at ? "Neu einlesen" : "Einlesen"}</button>${sto.at ? `<span class="note">Stand ${new Date(sto.at * 1000).toLocaleString("de-DE")}</span>` : ""}</div>
+        ${units.length ? `<div style="overflow-x:auto"><table class="lan"><thead><tr><th>Engine</th><th>Modell</th><th class="num">Größe</th><th>Laufwerk</th><th></th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
+        <div class="note">„in Benutzung“: eine Engine hat Dateien dieses Modells geöffnet. Erst entladen oder die Engine stoppen, dann lässt es sich löschen. Gelöschte Modelle lädt eine Engine beim nächsten Einrichten neu herunter.</div>` : ""}
+        <div class="kv" style="margin-top:6px"><label class="inline">Modellablage <select data-hstorage>${opts}</select></label>${sto.possible && !mv.running ? `<button class="btn small" type="button" data-hstorage-apply>Übernehmen</button>` : ""}</div>
+        ${moving}
+        <div class="note">Alle Modellordner (llama.cpp, Strata, Maya, ninfer, vLLM) ziehen auf das gewählte Laufwerk um, nach <code>myrmid-models/</code>; an der alten Stelle bleibt ein Verweis. Auch neue Downloads landen dort. „automatisch“ nimmt das Laufwerk mit dem meisten Platz und zieht um, sobald eines eingebunden ist (spätestens beim täglichen Lauf).${cands.length ? "" : " Noch ist kein weiteres Laufwerk eingebunden."} Ein neues Laufwerk muss fest eingebunden sein, z. B. <code>sudo mkfs.ext4 /dev/nvme1n1</code> (löscht es!), <code>sudo mkdir /mnt/nvme2</code>, in <code>/etc/fstab</code>: <code>UUID=… /mnt/nvme2 ext4 defaults,nofail 0 2</code> (UUID mit <code>blkid</code>), dann <code>sudo mount -a</code>.</div>
+      </details>`;
+    })();
     const maintRow = `<div class="kv">${x.maintenance
         ? `<span class="note">Wartung: nicht im Routing, wird weder geweckt noch schlafen gelegt.</span><button class="btn quiet small" type="button" data-hmaint="off">Wartung beenden</button>`
         : `<button class="btn quiet small" type="button" data-hmaint="on" title="Aus dem Routing nehmen, z. B. wenn der PC aus ist">Wartungsmodus</button>`}<button class="btn quiet small" type="button" data-hremove="${esc(x.name)}" title="Den PC aus MyrmidLM entfernen, z. B. wenn es ihn nicht mehr gibt">Entfernen</button></div>`;
@@ -2057,7 +2084,7 @@ function renderHosts(s) {
       ${now}${prog}${x.error ? `<div class="note bad">${esc(x.error)}</div>` : ""}${x.note ? `<div class="note">${esc(x.note)}</div>` : ""}${nvErr(x.nvidia_error)}${extProg}${hostStats(x)}${layoutRow}
       ${maintRow.replace(/<\/div>$/, "")}${roleBtn}</div>${x.asleep ? sleepRow : ""}
       <details class="host-more"${hostOpen[x.id + ":more"] ?? Object.keys(hostEdits[x.id] || {}).length > 0 ? " open" : ""}><summary>${moreSummary}</summary>
-      ${embedRow}${imageRow}${speechRow}${x.asleep ? "" : sleepRow}${powerRow}
+      ${embedRow}${imageRow}${speechRow}${x.asleep ? "" : sleepRow}${powerRow}${storageRow}
       ${x.spec_info && x.spec_info.text && !EXT_META[x.engine] ? `<div class="note">Vorausraten: ${esc(x.spec_info.text)}</div>` : ""}
       ${strataRow}${strataInstallRow}
       ${!EXT_META[x.engine] && (x.state === "ready" || x.state === "tuning" || x.tuned || x.tune_job) ? `<div class="kv"><span class="note">${esc(tuneText(x.tune_job, x.tuned) || "Autotune: misst die schnellsten Einstellungen für dieses Modell auf diesem PC.")}</span>${
@@ -2127,7 +2154,12 @@ $("hosts").addEventListener("toggle", (ev) => {
   if (ev.target.matches("details.strata-inst[data-ext]")) hostOpen[id + ":si:" + ev.target.dataset.ext] = ev.target.open;
   if (ev.target.matches("details.strata-inst[data-am]")) hostOpen[id + ":am:" + ev.target.dataset.am] = ev.target.open;
   if (ev.target.matches("details.strata-set:not(.roles-set)")) hostOpen[id + ":ss"] = ev.target.open;
-  if (ev.target.matches("details.power-set")) hostOpen[id + ":pw"] = ev.target.open;
+  if (ev.target.matches("details.power-set") && !ev.target.matches("[data-sto]")) hostOpen[id + ":pw"] = ev.target.open;
+  if (ev.target.matches("details[data-sto]")) {
+    hostOpen[id + ":sto"] = ev.target.open;
+    const h = ((last && last.hosts && last.hosts.hosts) || []).find((y) => y.id === id);
+    if (ev.target.open && h && h.storage && h.storage.possible && (!h.storage.at || Date.now() / 1000 - h.storage.at > 300)) hostAction({ host: id, models: { action: "scan" } });
+  }
   if (ev.target.matches("details.roles-set")) hostOpen[id + ":roles"] = ev.target.open;
 }, true);
 $("hosts").addEventListener("click", (ev) => {
@@ -2268,6 +2300,20 @@ $("hosts").addEventListener("click", (ev) => {
     Object.keys(hostEdits[card.dataset.id] || {}).filter((k) => k.startsWith("pw_")).forEach((k) => delete hostEdits[card.dataset.id][k]);
     ev.target.disabled = true; ev.target.textContent = "wird gesetzt …";
     hostAction({ host: card.dataset.id, power: limits });
+  }
+  if (ev.target.matches("[data-hmodels-scan]")) { ev.target.disabled = true; ev.target.textContent = "liest ein …"; hostAction({ host: card.dataset.id, models: { action: "scan" } }); }
+  if (ev.target.matches("[data-hmodel-del]")) {
+    if (!confirm(`${ev.target.dataset.name} endgültig löschen?\n\nDie Dateien werden auf dem PC entfernt. Wird das Modell später wieder gebraucht, lädt die Engine es neu herunter.`)) return;
+    ev.target.disabled = true; ev.target.textContent = "löscht …";
+    hostAction({ host: card.dataset.id, models: { action: "delete", id: ev.target.dataset.hmodelDel } });
+  }
+  if (ev.target.matches("[data-hstorage-apply]")) {
+    const v = card.querySelector("[data-hstorage]").value;
+    const mode = v.startsWith("disk:") ? "disk" : v, mount = v.startsWith("disk:") ? v.slice(5) : "";
+    const what = mode === "system" ? "zurück auf die Systemplatte" : mode === "auto" ? "auf das Laufwerk mit dem meisten Platz" : `nach ${mount}`;
+    if (!confirm(`Alle Modelle dieses PCs ${what} verschieben?\n\nDas kann bei großen Modellen lange dauern. Laufende Engines arbeiten weiter; der llama.cpp-Dienst startet am Ende neu.`)) return;
+    ev.target.disabled = true;
+    hostAction({ host: card.dataset.id, models: { action: "storage", mode, mount } });
   }
   if (ev.target.matches("[data-hpower-reset]")) {
     const bus = ev.target.dataset.hpowerReset;

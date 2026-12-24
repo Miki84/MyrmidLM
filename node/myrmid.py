@@ -4814,6 +4814,578 @@ def request_gpu_power(body: dict) -> dict:
     return {"ok": True}
 
 
+# ── Model storage: list and delete models, move them to another drive ─────────
+#
+# The root helper (actions "models-scan", "model-delete", "storage-set") looks
+# into each engine's model folder: llama.cpp's GGUFs of the host service,
+# Strata's and PolyStrata's data folder, Maya's models folder, ninfer's models,
+# vLLM's Hugging Face cache. A model is "in use" when a process has one of its
+# files open or mapped. Deleting takes only what a fresh scan lists, by its id.
+#
+# Another drive: each engine's model folder moves to <drive>/myrmid-models/<engine>
+# and a symlink stays in its place, so the engines (and their downloads) use the
+# new drive without any setting of their own. The host service may write there
+# (a drop-in with ReadWritePaths and an owner fix before it starts).
+
+STORAGE_CONF = Path(env("STORAGE_CONF", "/etc/myrmid/storage.json"))
+STORAGE_SCAN = Path(f"{RUN_DIR}/models.json")         # the last scan, for the host's status (no secrets in it)
+STORAGE_MOVE = Path(f"{RUN_DIR}/storage-move.json")   # progress of a move
+STORAGE_RESULT = Path(f"{RUN_DIR}/storage-result.json")  # how the last request ended
+STORAGE_UNIT = "myrmid-storage-move"
+STORAGE_SUB = "myrmid-models"
+STORAGE_MIN_FREE_GB = 20
+HOST_MODELS = (Path("/var/lib/private/myrmid/models"), Path("/var/lib/myrmid/models"))
+HOST_STORAGE_DROPIN = Path(env("UNIT_DIR", "/etc/systemd/system")) / "myrmid-host.service.d" / "storage.conf"
+SYSTEM_MOUNTS = ("/", "/boot", "/boot/efi", "/var", "/usr", "/home", "/opt", "/srv", "/tmp")
+
+
+def _storage_result(action: str, ok: bool, error: str, res: dict) -> None:
+    tmp = STORAGE_RESULT.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"at": time.time(), "action": action, "ok": ok, "error": error,
+                               **{k: v for k, v in res.items() if k in ("deleted", "freed_gb", "note", "to")}},
+                              ensure_ascii=False))
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, STORAGE_RESULT)
+
+
+def storage_conf() -> dict:
+    try:
+        d = json.loads(STORAGE_CONF.read_text())
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _home_of(user: str) -> Optional[Path]:
+    import pwd
+    try:
+        return Path(pwd.getpwnam(user).pw_dir)
+    except KeyError:
+        return None
+
+
+def model_roots() -> list[dict]:
+    """Every engine's model folder on this PC: {engine, label, kind, root, owner (user or "")}."""
+    out = []
+    host = next((p for p in HOST_MODELS if p.exists() or p.is_symlink()), None)
+    if host:
+        out.append({"engine": "llama", "label": "llama.cpp", "kind": "llama", "root": host, "models": host, "owner": ""})
+    for x in EXTS.values():
+        conf = strata_conf(x)
+        if not conf:
+            continue
+        d, user = Path(conf["dir"]), str(conf.get("user") or "")
+        home = _home_of(user) if user else None
+        roots: list[Path] = []
+        if x.kind == "strata":
+            data = None
+            if home and x.key == "strata":
+                try:
+                    data = json.loads((home / ".config" / "strata" / "settings.json").read_text()).get("data_dir")
+                except (OSError, ValueError, AttributeError):
+                    data = None
+            cands = [Path(data)] if data else []
+            cands += [d.parent / f"{n}-data" for n in (x.label, *x.dir_names)]
+            # the whole data folder moves (Strata checks the free space there), the models are in its models/
+            roots = [next((c for c in cands if (c / "models").exists()), cands[0])]
+        elif x.kind == "maya":
+            seen = set()
+            for cfg in sorted(d.glob("maya-*.json")):
+                try:
+                    md = (json.loads(cfg.read_text()).get("installer") or {}).get("models_dir")
+                except (OSError, ValueError, AttributeError):
+                    md = None
+                if md and md not in seen:
+                    seen.add(md)
+                    roots.append(Path(md))
+            if not roots:
+                roots = [d.parent / "Maya-data" / "models"]
+        elif x.kind == "ninfer":
+            roots = [d / "models"]
+        elif x.kind == "vllm" and home:
+            roots = [home / ".cache" / "huggingface" / "hub"]
+        for i, r in enumerate(roots):
+            out.append({"engine": x.key + (f"-{i}" if i else ""), "label": x.label, "kind": x.kind, "root": r,
+                        "models": r / "models" if x.kind == "strata" else r, "owner": user})
+    return out
+
+
+def _du(p: Path) -> tuple[int, int, float]:
+    """(bytes on disk, files, newest mtime) of a file or folder, symlinks followed once at the top."""
+    try:
+        real = p.resolve()
+        if real.is_file():
+            st = real.stat()
+            return st.st_blocks * 512, 1, st.st_mtime
+    except OSError:
+        return 0, 0, 0.0
+    size, n, newest = 0, 0, 0.0
+    for dirpath, _dirs, files in os.walk(real):
+        for f in files:
+            try:
+                st = os.lstat(os.path.join(dirpath, f))
+            except OSError:
+                continue
+            size += st.st_blocks * 512
+            n += 1
+            newest = max(newest, st.st_mtime)
+    return size, n, newest
+
+
+def _units(root: dict) -> list[dict]:
+    """The models in one engine folder: what a person would call one model, with its paths."""
+    r: Path = root["models"]
+    try:
+        base = r.resolve()
+        if not base.is_dir():
+            return []
+    except OSError:
+        return []
+    units: list[dict] = []
+    kind = root["kind"]
+    if kind == "llama":  # one folder of GGUFs: a model is its shards (and nothing else)
+        groups: dict[str, list[Path]] = {}
+        for f in sorted(base.iterdir()):
+            if f.is_file() and f.name.lower().endswith((".gguf", ".gguf.part", ".part")):
+                stem = SPLIT_RE.sub("", f.name).removesuffix(".part")
+                stem = re.sub(r"\.gguf$", "", stem, flags=re.I)
+                groups.setdefault(stem, []).append(f)
+        for name, files in groups.items():
+            units.append({"name": name, "paths": files, "partial": any(f.name.endswith(".part") for f in files)})
+    elif kind == "strata":  # a folder per model (models/<family>/<…>/<model>) holding its GGUFs
+        for dirpath, dirs, files in os.walk(base):
+            depth = Path(dirpath).relative_to(base).parts
+            if len(depth) > 5:
+                dirs[:] = []
+                continue
+            if Path(dirpath) != base and any(f.lower().endswith((".gguf", ".gguf.part")) for f in files):
+                rel = Path(dirpath).relative_to(base)
+                units.append({"name": str(rel), "paths": [Path(dirpath)], "partial": any(f.endswith(".part") for f in files)})
+                dirs[:] = []  # its sub-folders belong to it
+        units += [{"name": f.name, "paths": [f], "partial": f.name.endswith(".part")} for f in sorted(base.iterdir())
+                  if f.is_file() and f.name.lower().endswith((".gguf", ".gguf.part"))]
+    elif kind == "vllm":
+        units = [{"name": p.name[len("models--"):].replace("--", "/"), "paths": [p], "partial": False}
+                 for p in sorted(base.iterdir()) if p.is_dir() and p.name.startswith("models--")]
+    else:  # Maya, ninfer: every entry of the models folder
+        units = [{"name": p.name, "paths": [p], "partial": p.name.endswith(".part")}
+                 for p in sorted(base.iterdir()) if not p.name.startswith(".")]
+    return units
+
+
+def _open_files() -> dict[str, str]:
+    """Paths that a process has open or mapped -> that process (name and pid)."""
+    out: dict[str, str] = {}
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            name = Path(f"/proc/{pid}/comm").read_text().strip()
+        except OSError:
+            continue
+        who = f"{name} ({pid})"
+        try:
+            for fd in os.listdir(f"/proc/{pid}/fd"):
+                try:
+                    t = os.readlink(f"/proc/{pid}/fd/{fd}")
+                except OSError:
+                    continue
+                if t.startswith("/"):
+                    out.setdefault(t, who)
+        except OSError:
+            pass
+        try:
+            with open(f"/proc/{pid}/maps") as f:
+                for line in f:
+                    p = line.split(None, 5)
+                    if len(p) == 6 and p[5].startswith("/"):
+                        out.setdefault(p[5].strip(), who)
+        except OSError:
+            pass
+    return out
+
+
+def _mount_of(p: Path, disks: list[dict]) -> str:
+    try:
+        real = str(p.resolve())
+    except OSError:
+        return ""
+    best = ""
+    for d in disks:
+        m = d["mount"]
+        if (real == m or real.startswith(m.rstrip("/") + "/")) and len(m) > len(best):
+            best = m
+    return best
+
+
+def _unit_id(paths: list[Path]) -> str:
+    return hashlib.sha1("\0".join(sorted(str(p) for p in paths)).encode()).hexdigest()[:16]
+
+
+def models_scan() -> dict:
+    """All models of all engines, with size, drive and whether something uses them; written for the host."""
+    disks = disk_usage_list(limit=12)
+    opened = _open_files()
+    roots_out, units_out = [], []
+    for root in model_roots():
+        r = root["root"]
+        try:
+            link = r.is_symlink()
+            real = r.resolve()
+        except OSError:
+            link, real = False, r
+        roots_out.append({"engine": root["engine"], "label": root["label"], "path": str(r), "real": str(real),
+                          "moved": link, "mount": _mount_of(r, disks), "exists": real.exists()})
+        for u in _units(root):
+            size = files = 0
+            newest = 0.0
+            for p in u["paths"]:
+                s, n, m = _du(p)
+                size, files, newest = size + s, files + n, max(newest, m)
+            reals = [str(p.resolve()) for p in u["paths"]]
+            user = next((who for path, who in opened.items()
+                         if any(path == rp or path.startswith(rp.rstrip("/") + "/") for rp in reals)), "")
+            units_out.append({"id": _unit_id(u["paths"]), "engine": root["engine"], "label": root["label"],
+                              "name": u["name"], "bytes": size, "files": files, "changed": int(newest),
+                              "partial": bool(u["partial"]), "mount": _mount_of(u["paths"][0], disks),
+                              "in_use": user, "paths": [str(p) for p in u["paths"]]})
+    units_out.sort(key=lambda u: (-u["bytes"]))
+    res = {"at": int(time.time()), "roots": roots_out, "units": units_out, "disks": disks,
+           "target": storage_conf(), "candidates": storage_candidates(disks)}
+    tmp = STORAGE_SCAN.with_suffix(".tmp")
+    tmp.write_text(json.dumps(res, ensure_ascii=False))
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, STORAGE_SCAN)
+    return res
+
+
+def model_delete(uid: str) -> dict:
+    """Deletes one model a fresh scan lists (by id), unless a process uses it."""
+    if not re.fullmatch(r"[0-9a-f]{16}", uid or ""):
+        raise UpdateError("unbekanntes Modell")
+    scan = models_scan()
+    u = next((x for x in scan["units"] if x["id"] == uid), None)
+    if not u:
+        raise UpdateError("Modell nicht (mehr) gefunden: Liste neu laden")
+    if u["in_use"]:
+        raise UpdateError(f"{u['name']} wird gerade benutzt ({u['in_use']}): erst das Modell entladen oder die Engine stoppen")
+    roots = {r["engine"]: Path(r["real"]) for r in scan["roots"]}
+    base = roots.get(u["engine"])
+    for p in map(Path, u["paths"]):
+        real = p.resolve()
+        if base is None or not str(real).startswith(str(base).rstrip("/") + "/") or real == base:
+            raise UpdateError(f"{p} liegt nicht im Modellordner von {u['label']}: nicht gelöscht")
+    freed = u["bytes"]
+    for p in map(Path, u["paths"]):
+        real = p.resolve()
+        if real.is_dir():
+            shutil.rmtree(real)
+        elif real.exists():
+            real.unlink()
+        if p.is_symlink():
+            p.unlink()
+    log(f"Models: deleted {u['label']} {u['name']} ({freed / 2**30:.1f} GB)")
+    models_scan()
+    return {"ok": True, "deleted": u["name"], "freed_gb": round(freed / 2**30, 1)}
+
+
+def storage_candidates(disks: Optional[list] = None) -> list[dict]:
+    """Drives that can take the models: real file systems apart from the system's (/, /boot, /home ...),
+    writable, with room."""
+    out = []
+    for d in disks if disks is not None else disk_usage_list(limit=12):
+        if d["mount"] in SYSTEM_MOUNTS:
+            continue
+        free_gb = (d["total_mb"] - d["used_mb"]) / 1024
+        out.append({**d, "free_gb": round(free_gb, 1), "ok": free_gb >= STORAGE_MIN_FREE_GB})
+    return out
+
+
+def _storage_owner(root: dict) -> tuple[int, int]:
+    """Who the files must belong to: the engine's user, or the host service's (dynamic) user."""
+    import pwd
+    if root["owner"]:
+        pw = pwd.getpwnam(root["owner"])
+        return pw.pw_uid, pw.pw_gid
+    for p in (Path("/var/lib/private/myrmid"), Path("/var/lib/myrmid")):
+        try:
+            st = p.stat()
+            return st.st_uid, st.st_gid
+        except OSError:
+            continue
+    return 0, 0
+
+
+def _chown_tree(p: Path, uid: int, gid: int) -> None:
+    for dirpath, dirs, files in os.walk(p):
+        for n in [dirpath] + [os.path.join(dirpath, f) for f in files]:
+            try:
+                os.lchown(n, uid, gid)
+            except OSError:
+                pass
+
+
+def _move_progress(**kw) -> None:
+    st = {}
+    try:
+        st = json.loads(STORAGE_MOVE.read_text())
+    except (OSError, ValueError):
+        pass
+    st.update(kw, at=int(time.time()))
+    tmp = STORAGE_MOVE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(st, ensure_ascii=False))
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, STORAGE_MOVE)
+
+
+def _copy_tree(src: Path, dst: Path, done: list) -> None:
+    """Copies src into dst (files keep their times), counting the bytes for the progress."""
+    for dirpath, dirs, files in os.walk(src):
+        rel = Path(dirpath).relative_to(src)
+        (dst / rel).mkdir(parents=True, exist_ok=True)
+        for f in files:
+            s, t = Path(dirpath) / f, dst / rel / f
+            if s.is_symlink():
+                if not t.exists():
+                    os.symlink(os.readlink(s), t)
+                continue
+            if t.exists() and t.stat().st_size == s.stat().st_size:
+                done[0] += s.stat().st_size
+                continue
+            shutil.copy2(s, t)
+            done[0] += s.stat().st_size
+            if time.time() - done[1] > 2:
+                done[1] = time.time()
+                _move_progress(done_bytes=done[0], current=str(rel / f))
+
+
+def _host_dropin(target: Optional[Path]) -> None:
+    """The host service may write to the models on the other drive (and their files are its own again
+    before it starts: a dynamic user's id can change)."""
+    if target is None:
+        if HOST_STORAGE_DROPIN.exists():
+            HOST_STORAGE_DROPIN.unlink()
+            _systemctl("daemon-reload")
+        return
+    HOST_STORAGE_DROPIN.parent.mkdir(parents=True, exist_ok=True)
+    HOST_STORAGE_DROPIN.write_text(
+        "# MyrmidLM: the models are on another drive (dashboard, Modellablage)\n[Service]\n"
+        f"ReadWritePaths={target}\nExecPaths=-{target}\n"
+        f"ExecStartPre=+{PREFIX / 'current' / 'bin' / 'myrmid'} storage fix-owner\n")
+    _systemctl("daemon-reload")
+
+
+def storage_move(to: str) -> dict:
+    """Moves every engine's model folder to <to>/myrmid-models/<engine> (or back to the system drive with
+    "system"), leaving a symlink in its place. Runs as its own unit (myrmid storage move)."""
+    _move_progress(running=True, phase="Vorbereitung", error="", done_bytes=0, total_bytes=0, current="", to=to,
+                   started=int(time.time()), finished=0)
+    try:
+        roots = model_roots()
+        if to != "system":
+            dest_base = Path(to) / STORAGE_SUB
+            mount = next((c for c in storage_candidates() if c["mount"] == to), None)
+            if not mount:
+                raise UpdateError(f"{to} ist kein geeignetes Laufwerk (eigenes Dateisystem, nicht das System)")
+        total = sum(_du(r["root"])[0] for r in roots if r["root"].exists() and not (
+            to != "system" and r["root"].is_symlink() and str(r["root"].resolve()).startswith(str(Path(to)))))
+        if to != "system":
+            free = shutil.disk_usage(to).free
+            if free < total + STORAGE_MIN_FREE_GB * 2**30:
+                raise UpdateError(f"zu wenig Platz auf {to}: {free / 2**30:.0f} GB frei, gebraucht "
+                                  f"{total / 2**30:.0f} GB und {STORAGE_MIN_FREE_GB} GB Reserve")
+        _move_progress(total_bytes=total, phase="Kopieren")
+        done = [0, time.time()]
+        host_target = None
+        for r in roots:
+            p: Path = r["root"]
+            uid, gid = _storage_owner(r)
+            if to == "system":  # back: the link's target into a real folder at the old place
+                if not p.is_symlink():
+                    continue
+                src = p.resolve()
+                tmp = p.with_name(p.name + ".myrmid-back")
+                _copy_tree(src, tmp, done)
+                _chown_tree(tmp, uid, gid)
+                p.unlink()
+                os.replace(tmp, p)
+                shutil.rmtree(src, ignore_errors=True)
+                log(f"Storage: {r['label']} models back in {p}")
+                continue
+            dest = dest_base / r["engine"]
+            if p.is_symlink() and p.resolve() == dest.resolve():
+                if r["kind"] == "llama":
+                    host_target = dest
+                continue
+            src = p.resolve() if p.exists() else None
+            dest.mkdir(parents=True, exist_ok=True)
+            if src and src.is_dir():
+                _copy_tree(src, dest, done)
+            _chown_tree(dest_base if dest_base.exists() else dest, *(_storage_owner(r)))
+            os.chown(dest, uid, gid)
+            old = p.with_name(p.name + ".myrmid-old")
+            if p.is_symlink():
+                p.unlink()
+            elif p.exists():
+                os.replace(p, old)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(dest, p)
+            if old.exists():
+                shutil.rmtree(old, ignore_errors=True)
+            if src and p != src and src.exists() and src != dest.resolve() and not str(src).startswith(str(dest_base)):
+                shutil.rmtree(src, ignore_errors=True)  # an earlier move's folder on a third drive
+            if r["kind"] == "llama":
+                host_target = dest
+            log(f"Storage: {r['label']} models now on {dest}")
+        os.chmod(dest_base, 0o755) if to != "system" and dest_base.exists() else None
+        _host_dropin(host_target)
+        conf = storage_conf()
+        conf.update(mount="" if to == "system" else to, moved_at=int(time.time()))
+        STORAGE_CONF.parent.mkdir(parents=True, exist_ok=True)
+        STORAGE_CONF.write_text(json.dumps(conf, indent=1) + "\n")
+        if _unit_active("myrmid-host"):
+            _systemctl("restart", "myrmid-host")
+        _move_progress(running=False, phase="fertig", finished=int(time.time()), done_bytes=done[0])
+        models_scan()
+        return {"ok": True}
+    except Exception as e:  # noqa: BLE001 - shown in the dashboard
+        log(f"Storage: move failed: {e}")
+        _move_progress(running=False, phase="Fehler", error=str(e)[:400], finished=int(time.time()))
+        return {"ok": False, "error": str(e)}
+
+
+def storage_set(req: dict) -> dict:
+    """The dashboard's Modellablage: mode "system", "disk" (with mount) or "auto" (the drive with the most
+    room). A move runs as its own unit."""
+    mode = str(req.get("mode") or "")
+    if mode not in ("system", "disk", "auto"):
+        raise UpdateError("Modellablage: system, disk oder auto")
+    to = "system"
+    if mode == "disk":
+        to = str(req.get("mount") or "")
+        if not any(c["mount"] == to and c["ok"] for c in storage_candidates()):
+            raise UpdateError(f"{to or '?'} ist kein geeignetes Laufwerk (mindestens {STORAGE_MIN_FREE_GB} GB frei)")
+    elif mode == "auto":
+        cands = [c for c in storage_candidates() if c["ok"]]
+        if not cands:
+            conf = {**storage_conf(), "mode": "auto"}
+            STORAGE_CONF.parent.mkdir(parents=True, exist_ok=True)
+            STORAGE_CONF.write_text(json.dumps(conf, indent=1) + "\n")
+            return {"ok": True, "note": "Noch kein weiteres Laufwerk: Myrmid verschiebt, sobald eines eingebunden ist"}
+        to = max(cands, key=lambda c: c["free_gb"])["mount"]
+    conf = {**storage_conf(), "mode": mode}
+    STORAGE_CONF.parent.mkdir(parents=True, exist_ok=True)
+    STORAGE_CONF.write_text(json.dumps(conf, indent=1) + "\n")
+    if (conf.get("mount") or "system") == to:
+        return {"ok": True, "note": "schon so"}
+    try:
+        if json.loads(STORAGE_MOVE.read_text()).get("running"):
+            raise UpdateError("es wird schon verschoben")
+    except (OSError, ValueError):
+        pass
+    r = subprocess.run(["systemd-run", f"--unit={STORAGE_UNIT}", "--collect", "--quiet", "-p", "TimeoutStartSec=24h",
+                        str(PREFIX / "current" / "bin" / "myrmid"), "storage", "move", "--to", to],
+                       capture_output=True, text=True, timeout=30)
+    if r.returncode:
+        raise UpdateError(f"systemd-run: {(r.stderr or r.stdout).strip()[:300]}")
+    _move_progress(running=True, phase="startet", to=to, error="", done_bytes=0, total_bytes=0)
+    return {"ok": True, "to": to}
+
+
+def storage_auto_check() -> None:
+    """The daily timer: with "auto", a drive that came since takes the models; with a drive chosen, an engine
+    installed since moves its models there too."""
+    conf = storage_conf()
+    try:
+        if json.loads(STORAGE_MOVE.read_text()).get("running"):
+            return
+    except (OSError, ValueError):
+        pass
+    mount = conf.get("mount") or ""
+    try:
+        if mount and os.path.ismount(mount):
+            dest = Path(mount) / STORAGE_SUB
+            behind = [r for r in model_roots() if r["root"].exists() and not (
+                r["root"].is_symlink() and str(r["root"].resolve()).startswith(str(dest)))]
+            if behind:
+                log(f"Storage: {', '.join(r['label'] for r in behind)} not yet on {mount}: moving")
+                subprocess.run(["systemd-run", f"--unit={STORAGE_UNIT}", "--collect", "--quiet", "-p",
+                                "TimeoutStartSec=24h", str(PREFIX / "current" / "bin" / "myrmid"), "storage", "move",
+                                "--to", mount], capture_output=True, text=True, timeout=30)
+            return
+        if conf.get("mode") == "auto" and not mount and any(c["ok"] for c in storage_candidates()):
+            storage_set({"mode": "auto"})
+    except UpdateError as e:
+        log(f"Storage: {e}")
+
+
+def storage_fix_owner() -> None:
+    """ExecStartPre of the host service (as root): its models on the other drive belong to its user again."""
+    for r in model_roots():
+        if r["kind"] == "llama" and r["root"].is_symlink():
+            uid, gid = _storage_owner(r)
+            _chown_tree(r["root"].resolve(), uid, gid)
+
+
+def cmd_storage(args) -> None:
+    if args.what == "scan":
+        print(json.dumps(models_scan(), indent=1, ensure_ascii=False, default=str))
+    elif args.what == "move":
+        res = storage_move(args.to or "system")
+        if not res.get("ok"):
+            die(res.get("error") or "move failed")
+    elif args.what == "fix-owner":
+        storage_fix_owner()
+    elif args.what == "auto":
+        storage_auto_check()
+
+
+def request_models(body: dict) -> dict:
+    """The host's /models (from the master): scan, delete or the Modellablage, through the root helper."""
+    act = str(body.get("action") or "scan")
+    if act == "status":
+        return storage_status()
+    req = {"scan": {"action": "models-scan"}, "delete": {"action": "model-delete", "id": str(body.get("id") or "")},
+           "storage": {"action": "storage-set", "mode": str(body.get("mode") or ""), "mount": str(body.get("mount") or "")}
+           }.get(act)
+    if not req:
+        return {"ok": False, "error": "unbekannte Aktion"}
+    before = time.time()
+    res = request_update(req)
+    if not res.get("ok"):
+        return res
+    done = {}
+    for _ in range(480):  # a scan of large folders, or deleting a big model, takes a few seconds
+        time.sleep(0.25)
+        try:
+            done = json.loads(STORAGE_RESULT.read_text())
+            if float(done.get("at") or 0) >= before - 1 and done.get("action") == req["action"]:
+                break
+        except (OSError, ValueError):
+            pass
+        done = {}
+    st = storage_status()
+    if not done:
+        st["error"] = "Keine Antwort vom Root-Helfer (journalctl -u myrmid-update-request)"
+    elif not done.get("ok"):
+        st["error"] = done.get("error") or "fehlgeschlagen"
+    else:
+        st["result"] = {k: v for k, v in done.items() if k not in ("at", "action", "ok", "error")}
+    return st
+
+
+def storage_status() -> dict:
+    try:
+        scan = json.loads(STORAGE_SCAN.read_text())
+    except (OSError, ValueError):
+        scan = {}
+    try:
+        move = json.loads(STORAGE_MOVE.read_text())
+    except (OSError, ValueError):
+        move = {}
+    return {"ok": True, **scan, "move": move}
+
+
 # ── Updates ──────────────────────────────────────────────────────────────────
 #
 # Releases are the git tags vX.Y.Z of the MyrmidLM repo (llama.cpp moves only
@@ -4850,7 +5422,8 @@ SERVICES = ("myrmid-server", "myrmid-worker", "myrmid-host")
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 RELEASE_RE = re.compile(r"^(\d+\.\d+\.\d+|main-[0-9a-f]{7,40})$")
 UPDATE_ACTIONS = ("check", "prepare", "activate", "rollback", "auto", "strata-install", "maya-install",
-                  "polystrata-install", "ninfer-install", "vllm-install", "gpu-power")
+                  "polystrata-install", "ninfer-install", "vllm-install", "gpu-power", "models-scan", "model-delete",
+                  "storage-set")
 UPDATE_HEALTH_S = 30  # services must stay up this long after a switch
 UPDATE_SELF_AFTER_S = 7 * 86400  # a worker whose master never asks switches itself after a week
 MIN_BUILD_FREE_GB = 3
@@ -5324,6 +5897,10 @@ def update_auto() -> dict:
     else does. A master's server switches its cluster itself (when idle); a
     worker or host with the cluster key waits for its master; one without
     the key can't be asked, so it switches itself (at the timer's hour)."""
+    try:
+        storage_auto_check()  # Modellablage "automatisch": a drive that came since takes the models
+    except Exception as e:  # noqa: BLE001
+        log(f"Storage: {e}")
     conf = read_conf()
     st = update_check()
     if st.get("newer") and not is_bad(st, st.get("latest")):
@@ -5361,6 +5938,15 @@ def update_apply_request() -> dict:
         return strata_install_start(req, EXTS[action.split("-")[0]])
     if action == "gpu-power":
         return gpu_power_apply_request(req)
+    if action in ("models-scan", "model-delete", "storage-set"):
+        try:
+            res = models_scan() if action == "models-scan" else model_delete(str(req.get("id") or "")) \
+                if action == "model-delete" else storage_set(req)
+            _storage_result(action, True, "", res if action != "models-scan" else {})
+            return res
+        except Exception as e:  # noqa: BLE001 - the dashboard shows it
+            _storage_result(action, False, str(e)[:400], {})
+            raise
     if action == "check":
         return update_check()
     if action == "prepare":
@@ -5422,7 +6008,8 @@ def request_update(body: dict) -> dict:
         return {"ok": False, "error": "a request is still running"}
     tmp = Path(f"{UPDATE_REQUEST}.tmp")
     tmp.write_text(json.dumps({"action": action, "version": version, "value": bool(body.get("value")),
-                               **{k: body[k] for k in ("user", "model", "context", "kv", "limits") if k in body}}))
+                               **{k: body[k] for k in ("user", "model", "context", "kv", "limits", "id", "mode", "mount")
+                                  if k in body}}))
     tmp.replace(UPDATE_REQUEST)
     return {"ok": True}
 
@@ -8166,6 +8753,7 @@ class HostAgent:
             if st["layout_owner"]:
                 if has_nvidia():
                     st["power"] = gpu_power_info()
+                st["storage"] = {**storage_status(), "possible": UPDATE_HELPER.exists()}
                 st["embed"] = node.embed.status()
                 st["image"] = node.image.status()
                 st["speech"] = node.speech.status()
@@ -10116,7 +10704,7 @@ class HostNode:
         posts.update({"/layout": self.set_layout, "/role": lambda body: request_role(str(body.get("role") or "")),
                       "/update": request_update, "/embed": self.set_embed, "/image": self.set_image,
                       "/speech": self.set_speech,
-                      "/power": request_gpu_power})
+                      "/power": request_gpu_power, "/models": request_models})
         gets["/embed"] = self.embed.status
         gets["/image"] = self.image.status
         gets["/speech"] = self.speech.status
@@ -13543,6 +14131,18 @@ class HostManager:
             if res.get("error"):
                 return {**self.info(), "error": res["error"]}
             return self.info()
+        if body.get("models"):
+            h = dict(self.hosts[hid], path="")  # the PC's first host speaks for its drives
+            m = body["models"] if isinstance(body["models"], dict) else {"action": str(body["models"])}
+            try:
+                res = self._call(h, "/models", {k: m.get(k) for k in ("action", "id", "mode", "mount")}, timeout=150)
+            except Exception as e:  # noqa: BLE001
+                return {**self.info(), "error": f"Modelle: {e}"}
+            if res.get("error"):
+                return {**self.info(), "error": res["error"]}
+            if m.get("action") == "delete":
+                log(f"Host {self.hosts[hid]['name']}: model deleted ({(res.get('result') or {}).get('deleted')})")
+            return {**self.info(), "models_result": res.get("result") or {}}
         if body.get("power"):
             h = dict(self.hosts[hid], path="")  # the PC's first host speaks for its cards
             try:
@@ -13687,7 +14287,7 @@ class HostManager:
                                                        "estimate_tps", "progress", "models", "stats", "layout",
                                                        "gpus", "layout_owner", "slot", "gpu", "switching", "tune_job", "tuned", "groups", "group", "nv_index",
                                                        "note", "snapshots", "rollback", "engine", "strata", "strata_install", "maya", "maya_install", "polystrata", "polystrata_install", "ninfer", "ninfer_install", "vllm", "vllm_install", "spec_info",
-                                                       "embed", "image", "speech", "power", "ext_progress",
+                                                       "embed", "image", "speech", "power", "storage", "ext_progress",
                                                        "nvidia_error")},
                               "busy": (st.get("metrics") or {}).get("requests_processing"),
                               "waiting": (st.get("metrics") or {}).get("requests_deferred")})
@@ -14564,6 +15164,15 @@ def main() -> None:
     gp.add_argument("gpu", nargs="?")
     gp.add_argument("watts", nargs="?")
     gp.set_defaults(fn=cmd_gpu_power)
+
+    sto = sub.add_parser("storage", help="the models of all engines on this PC, and the drive they are on (sudo)",
+                         description="scan: list every engine's models (size, drive, in use). move --to MOUNT|system: "
+                                     "move all model folders to <MOUNT>/myrmid-models (symlinks stay in their place) "
+                                     "or back. fix-owner: the host service's models on another drive belong to it "
+                                     "again (its ExecStartPre). auto: with Modellablage automatisch, move to a new drive.")
+    sto.add_argument("what", choices=("scan", "move", "fix-owner", "auto"))
+    sto.add_argument("--to")
+    sto.set_defaults(fn=cmd_storage)
 
     args = ap.parse_args()
     if getattr(args, "extra", None) and args.extra[:1] == ["--"]:
