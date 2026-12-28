@@ -2,7 +2,7 @@
 
 Neueste Version oben. Jede Version nennt, was sich für Sie ändert.
 
-## 2.34.0
+## 2.34.0 (2026-12-28)
 - **Änderungen im Dashboard:** Unter „Version“ zeigt „Was ist neu“, was die verfügbare Version gegenüber der laufenden ändert, und die Änderungen der laufenden Version. Die ganze Liste steht in `node/CHANGELOG.md`.
 - **Hilfe:** neuer Abschnitt „Festplatten und Modellablage“ (zweites Laufwerk einbinden, Modelle verschieben und löschen, Befehle).
 
