@@ -225,6 +225,7 @@ if [[ -n "$INSTALL_DIR" ]]; then
           "$BUILD"/bin/myrmid-probe "$BUILD"/bin/moe-cache-tune.py "$INSTALL_DIR/bin/"
     install -m 755 "$HERE/myrmid.py" "$INSTALL_DIR/bin/myrmid"
     install -m 644 "$HERE/dashboard.html" "$INSTALL_DIR/bin/dashboard.html"
+    if [[ -f "$HERE/CHANGELOG.md" ]]; then install -m 644 "$HERE/CHANGELOG.md" "$INSTALL_DIR/bin/CHANGELOG.md"; fi
     install -m 644 "$BUILD/bin/supported-archs.txt" "$INSTALL_DIR/bin/supported-archs.txt"
     # The release (for 'myrmid --version' and the updater) and the helper units it ships.
     if [[ -f "$HERE/../VERSION" ]]; then install -m 644 "$HERE/../VERSION" "$INSTALL_DIR/bin/VERSION"; fi

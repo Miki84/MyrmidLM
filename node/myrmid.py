@@ -4412,7 +4412,8 @@ class Dashboard:
                                  "/api/status": self.status,
                                  "/api/monitor": lambda: self.router.monitor() if self.router else {"requests": []},
                                  "/api/keys": lambda: self.router.keys_list() if self.router else {"keys": []},
-                                 "/api/stats": lambda: self.router.stats_report() if self.router else {"ranges": {}}},
+                                 "/api/stats": lambda: self.router.stats_report() if self.router else {"ranges": {}},
+                                 "/api/changelog": changelog_report},
                                 {"/api/bench": lambda body: self.run_bench(),
                                  "/api/router": self.set_router,
                                  "/api/rebalance": self.sup.api,
@@ -5599,11 +5600,56 @@ def update_check() -> dict:
     if ref:
         m = re.search(r'^RPC_VERSION = "([^"]+)"', _git("show", f"{ref}:node/myrmid.py", check=False), re.M)
         rpc = m.group(1) if m else None
+        try:  # what the newest version changes, for the dashboard (before it is built)
+            text = _git("show", f"{ref}:node/CHANGELOG.md", check=False)
+            if text.strip():
+                (UPDATE_DIR / "changelog-latest.md").write_text(text)
+                os.chmod(UPDATE_DIR / "changelog-latest.md", 0o644)
+        except (OSError, UpdateError):
+            pass
     cur = current_release()
     phase = read_update_state().get("phase")
     return write_update_state(phase="building" if phase == "building" else "idle", latest=latest, latest_rpc=rpc,
                               latest_ref=ref, checked=int(time.time()), current=cur, error="",
                               newer=is_newer(latest, cur), channel=conf["CHANNEL"])
+
+
+def changelog_sections(text: str) -> list[dict]:
+    """The changelog's "## X.Y.Z (date)" sections with their "- " lines."""
+    out, cur = [], None
+    for line in text.splitlines():
+        m = re.match(r"^##\s+(\d+\.\d+\.\d+)\s*(?:\((.*?)\))?\s*$", line)
+        if m:
+            cur = {"version": m.group(1), "date": m.group(2) or "", "items": []}
+            out.append(cur)
+        elif cur is not None and line.startswith("- "):
+            cur["items"].append(line[2:].strip())
+        elif cur is not None and line.startswith("  ") and cur["items"]:
+            cur["items"][-1] += " " + line.strip()
+    return out
+
+
+def changelog_report() -> dict:
+    """The running version's changes and those of the newest one (from the last check), newest first."""
+    own = ""
+    for p in (BIN_DIR / "CHANGELOG.md", Path(__file__).resolve().parent / "CHANGELOG.md"):
+        try:
+            own = p.read_text()
+            break
+        except OSError:
+            continue
+    try:
+        latest = (UPDATE_DIR / "changelog-latest.md").read_text()
+    except OSError:
+        latest = ""
+    secs = {s["version"]: s for s in changelog_sections(own)}
+    for s in changelog_sections(latest):
+        secs.setdefault(s["version"], s)
+    cur = own_version()
+    st = read_update_state()
+    ordered = sorted(secs.values(), key=lambda s: vkey(s["version"]), reverse=True)
+    return {"current": cur, "latest": st.get("latest"), "sections": ordered[:60],
+            "newer": [s["version"] for s in ordered if VERSION_RE.match(cur or "") and vkey(s["version"]) > vkey(cur)]}
 
 
 def update_prepare(version: Optional[str] = None) -> dict:

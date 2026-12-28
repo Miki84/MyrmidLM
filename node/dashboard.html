@@ -492,6 +492,11 @@ table.req tr.bg-task td { opacity: .72; }
   .strata-inst .si-form input { width: 110px; }
   .bad-text { color: var(--bad); }
   .good-text { color: var(--good); }
+  .cl h4 { margin: 12px 0 4px; font-size: .95rem; }
+  .cl h4 .muted { font-weight: normal; }
+  .cl ul { margin: 0 0 6px; padding-left: 20px; }
+  .cl li { margin: 2px 0; font-size: .88rem; }
+  .cl .new { color: var(--good); font-size: .8rem; margin-left: 6px; }
   .mf { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 8px; }
   .mf select, .mf input[type=search] { font: inherit; font-size: 0.82rem; padding: 4px 6px; border-radius: 7px; border: 1px solid var(--line); background: var(--bg); color: inherit; max-width: 16em; }
   .mf select.on, .mf input.on { border-color: var(--warn); }
@@ -736,6 +741,7 @@ table.req tr.bg-task td { opacity: .72; }
     <div>
       <p class="reb-state" id="up-state"></p>
       <table class="lan"><thead><tr><th>Rechner</th><th>Version</th><th>Gebaut</th><th>Zustand</th><th></th></tr></thead><tbody id="up-nodes"></tbody></table>
+      <details id="up-news" style="margin-top:10px"><summary style="cursor:pointer;font-weight:600">Was ist neu <span class="muted" id="up-news-sum"></span></summary><div id="up-news-body" class="cl"></div></details>
     </div>
   </section>
 
@@ -800,6 +806,22 @@ sudo myrmid update activate  # umstellen
 sudo myrmid update rollback  # zurück zur vorigen Version
 journalctl -u myrmid-update -n 50 --no-pager</pre>
         <p>Der Build braucht mindestens 3 GB freien Platz unter <code>/opt/myrmid</code>.</p>
+      </details>
+      <details class="help-card"><summary>Festplatten und Modellablage</summary>
+        <p>Jede Hostkarte zeigt unter CPU und RAM die Belegung jedes Laufwerks (<b>HDD</b>, ab 85 % gelb, ab 95 % rot). Unter <b>Weitere Einstellungen → Modelle und Speicher</b> stehen alle heruntergeladenen Modelle aller Engines mit Größe und Laufwerk; dort lassen sie sich löschen (nicht solange eine Engine sie benutzt) und auf ein anderes Laufwerk verschieben.</p>
+        <p><b>Zweites Laufwerk einbinden</b> (einmal auf dem PC, Myrmid formatiert nichts selbst):</p>
+        <pre>lsblk -f                              # neues Laufwerk finden, z. B. nvme1n1
+sudo mkfs.ext4 -L modelle /dev/nvme1n1   # ACHTUNG: löscht alles darauf
+sudo mkdir -p /mnt/nvme2
+sudo blkid /dev/nvme1n1               # UUID ablesen
+echo 'UUID=&lt;uuid&gt; /mnt/nvme2 ext4 defaults,nofail 0 2' | sudo tee -a /etc/fstab
+sudo mount -a && df -h /mnt/nvme2</pre>
+        <p><code>nofail</code>: fehlt das Laufwerk einmal, startet der PC trotzdem (die Modelle darauf fehlen dann). Nach dem Einbinden erscheint es als HDD-Balken und unter <b>Modellablage</b>.</p>
+        <p><b>Modellablage:</b> „Systemplatte“, ein bestimmtes Laufwerk oder „automatisch“ (das mit dem meisten Platz; zieht auch um, sobald ein Laufwerk neu eingebunden ist, spätestens beim täglichen Lauf). Beim Umstellen ziehen die Modellordner von llama.cpp, Strata (ganzer Ordner <code>Strata-data</code>), PolyStrata, Maya, ninfer und vLLM nach <code>&lt;Laufwerk&gt;/myrmid-models/</code>; an der alten Stelle bleibt ein Verweis. Neue Downloads landen damit auf dem neuen Laufwerk, ohne Einstellung in den Engines. Mindestens 20 GB müssen frei bleiben.</p>
+        <pre>sudo myrmid storage scan                 # alle Modelle mit Größe, Laufwerk, Nutzung
+sudo myrmid storage move --to /mnt/nvme2 # von Hand umziehen (oder --to system)
+ls -l /var/lib/private/myrmid/models     # Verweis prüfen
+journalctl -u myrmid-storage-move -n 50 --no-pager</pre>
       </details>
       <details class="help-card"><summary>Dienste und Logs</summary>
         <pre>systemctl status myrmid-server    # Master
@@ -2407,6 +2429,24 @@ function smRender(d) {
       <td><button class="btn quiet small" type="button" data-smsave>Speichern</button></td></tr>`;
   }).join("") || '<tr><td colspan="10" class="muted">Noch keine Modelle am Router.</td></tr>';
 }
+const clState = { t: 0 };
+function clInline(t) {
+  return esc(t).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/`([^`]+)`/g, "<code>$1</code>");
+}
+async function clFetch(force) {
+  if (!force && Date.now() - clState.t < 600000) return;
+  clState.t = Date.now();
+  let r;
+  try { r = await api("/api/changelog"); } catch (e) { return; }
+  const newer = new Set(r.newer || []), secs = r.sections || [];
+  const cur = secs.find((x) => x.version === r.current);
+  $("up-news-sum").textContent = newer.size ? `· ${newer.size} neuere Version${newer.size > 1 ? "en" : ""} verfügbar` : cur ? `· ${r.current}` : "";
+  const show = secs.filter((x) => newer.has(x.version) || x.version === r.current).concat(secs.filter((x) => !newer.has(x.version) && x.version !== r.current).slice(0, 8));
+  $("up-news-body").innerHTML = show.map((x) => `<h4>${esc(x.version)} <span class="muted">${esc(x.date || "")}</span>${newer.has(x.version) ? '<span class="new">noch nicht installiert</span>' : x.version === r.current ? '<span class="muted"> · läuft</span>' : ""}</h4><ul>${x.items.map((i) => `<li>${clInline(i)}</li>`).join("")}</ul>`).join("")
+    || '<p class="muted">Keine Änderungsliste gefunden.</p>';
+}
+$("up-news").addEventListener("toggle", () => { if ($("up-news").open) clFetch(true); });
+setTimeout(() => clFetch(true), 1500);
 async function smFetch(force) {
   if (smState.busy || (!force && Date.now() - smState.t < 60000) || !$("sm-box").open) return;
   smState.busy = true;
